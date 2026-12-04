@@ -157,9 +157,9 @@ def _configure_backend(
                 options["super_kernel_optimize_options"] = {
                     "aggressive_opt_strategies": {"task_breaker_bypass": 1},
                 }
-                options["super_kernel_debug_options"]={
-                    "debug_sync_all": 1,
-                },
+                # options["super_kernel_debug_options"]={
+                #     "debug_sync_all": 1,
+                # },
         process_kwargs_options(config, {"options": options})
     else:
         # torchair (reduce-overhead): use nested config structure directly.

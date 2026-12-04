@@ -207,9 +207,9 @@ def torch_npu_graph_wrapper(*args, **kwargs):
                 optimize_options={
                     "aggressive_opt_strategies": {"task_breaker_bypass": 1},
                 },
-                debug_options={
-                    "debug_sync_all": 1,
-                }
+                # debug_options={
+                #     "debug_sync_all": 1,
+                # }
             )
             logger.info_once("Super kernel optimization is enabled for ACL graph capture.")
     finally:
