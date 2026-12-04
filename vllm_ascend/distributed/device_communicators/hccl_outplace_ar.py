@@ -56,6 +56,7 @@ Safety nets
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 import torch
@@ -217,13 +218,15 @@ class HcclOutOfPlaceAllReduce:
     # ------------------------------------------------------------------ #
     # collective
     # ------------------------------------------------------------------ #
-    def all_reduce(self, tensor: torch.Tensor) -> torch.Tensor:
+    def all_reduce(self, tensor: torch.Tensor, *, before_wait: Callable[[], None] | None = None) -> torch.Tensor:
         """Reduce-sum ``tensor`` across the group into a *new* tensor."""
         if self._comm is None:
             raise RuntimeError("HcclOutOfPlaceAllReduce already shut down")
 
         out = torch.empty_like(tensor)
         if tensor.numel() == 0:
+            if before_wait is not None:
+                before_wait()
             return out
 
         with torch.npu.device(self.device):
@@ -250,6 +253,8 @@ class HcclOutOfPlaceAllReduce:
                 hcclComm_t(self._comm),
                 aclrtStream_t(self._coll_stream.npu_stream),
             )
+            if before_wait is not None:
+                before_wait()
             if compute_stream != self._coll_stream:
                 compute_stream.wait_stream(self._coll_stream)
         return out

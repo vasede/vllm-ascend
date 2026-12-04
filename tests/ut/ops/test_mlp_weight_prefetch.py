@@ -77,6 +77,39 @@ def test_runtime_token_gate_and_fence_order(prefetch_runtime, tokens, reduce_fir
         assert not requests
 
 
+@pytest.mark.parametrize("reduce_first", [False, True])
+def test_hccl_notify_prefetch_notify_hccl_wait(prefetch_runtime, monkeypatch, reduce_first):
+    from vllm_ascend.distributed.device_communicators.npu_communicator import NPUCommunicator
+
+    events, requests = prefetch_runtime
+    communicator = NPUCommunicator.__new__(NPUCommunicator)
+    communicator.device_group = object()
+    communicator.oop_all_reduce = None
+    group = SimpleNamespace(world_size=2, device_communicator=communicator)
+    monkeypatch.setattr(prefetch.torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(prefetch, "get_tp_group", lambda: group)
+
+    class Work:
+        def wait(self):
+            events.append("comm_wait")
+
+    def notify_communication(output, *, group, async_op):
+        assert group is communicator.device_group
+        assert async_op is True
+        events.append("comm_notify")
+        output.add_(2)
+        return Work()
+
+    monkeypatch.setattr(prefetch.torch.distributed, "all_reduce", notify_communication)
+    x = torch.randn(1, 8)
+    expected = x + 2
+    weight = torch.empty(16, 8)
+    actual = prefetch.all_reduce_with_weight_prefetch(x, weight, 1.0, reduce_first)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert events == ["comm_notify", "fork", "prefetch", "comm_wait"]
+    assert len(requests) == 1
+
+
 @pytest.mark.parametrize("ratio", [0.0, 1.0])
 def test_attention_prefetch_does_not_wait_after_add_rms_norm(prefetch_runtime, monkeypatch, ratio):
     events, requests = prefetch_runtime

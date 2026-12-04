@@ -15,6 +15,8 @@
 # This file is a part of the vllm-ascend project.
 #
 
+from collections.abc import Callable
+
 import torch
 import torch.distributed as dist
 from vllm.distributed.device_communicators.base_device_communicator import DeviceCommunicatorBase
@@ -87,6 +89,18 @@ class NPUCommunicator(DeviceCommunicatorBase):
         if self.oop_all_reduce is not None and self.oop_all_reduce.accepts(input_):
             return self.oop_all_reduce.all_reduce(input_)
         return super().all_reduce(input_)
+
+    def all_reduce_with_prefetch(self, input_: torch.Tensor, launch_prefetch: Callable[[], None]) -> torch.Tensor:
+        """Notify the prefetch stream after HCCL launch but before its wait."""
+        if self.oop_all_reduce is not None and self.oop_all_reduce.accepts(input_):
+            return self.oop_all_reduce.all_reduce(input_, before_wait=launch_prefetch)
+
+        work = dist.all_reduce(input_, group=self.device_group, async_op=True)
+        try:
+            launch_prefetch()
+        finally:
+            work.wait()
+        return input_
 
     def destroy(self) -> None:
         if self.oop_all_reduce is not None:

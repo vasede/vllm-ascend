@@ -11,6 +11,7 @@ aliasing an input or relying on unused, side-effect-only custom ops.
 import torch
 import torch_npu
 from vllm.distributed import tensor_model_parallel_all_reduce
+from vllm.distributed.parallel_state import get_tp_group
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
@@ -167,16 +168,22 @@ def all_reduce_with_weight_prefetch(
     if size <= 0 or not 0 < output.shape[0] < MLP_PREFETCH_TOKEN_THRESHOLD:
         return tensor_model_parallel_all_reduce(output)
 
-    # Submit the collective before notifying the prefetch stream. Recording
-    # a MatMul event here would put the prefetch notification first.
+    def launch_prefetch() -> None:
+        compute = torch_npu.npu.current_stream()
+        stream = prefetch_stream()
+        stream.wait_stream(compute)
+        with npu_stream_switch(stream):
+            # The stream wait supplies the dependency. The tensor dependency
+            # is unused because the collective may update output in-place.
+            torch_npu.npu_prefetch(weight, None, size, 0)
+
+    if torch.distributed.is_initialized():
+        tp_group = get_tp_group()
+        if tp_group.world_size > 1:
+            return tp_group.device_communicator.all_reduce_with_prefetch(output, launch_prefetch)
+
     output = tensor_model_parallel_all_reduce(output)
-    compute = torch_npu.npu.current_stream()
-    stream = prefetch_stream()
-    stream.wait_stream(compute)
-    with npu_stream_switch(stream):
-        # The stream wait supplies the dependency. The tensor dependency is
-        # unused because the collective may update its output in-place.
-        torch_npu.npu_prefetch(weight, None, size, 0)
+    launch_prefetch()
     # Prefetch only warms L2; the reduction and later matmul can read weight
     # directly even if the prefetch is still in flight.
     return output
