@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
-"""Dense MLP prefetch with stream dependencies contained in compute ops.
+"""Dense MLP prefetch with issue ordering contained in compute ops.
 
 Each op returns the real vector computation result consumed by the next
-projection. This keeps both stream fences in the compiled graph without
+projection. This keeps the prefetch issue in the compiled graph without
 aliasing an input or relying on unused, side-effect-only custom ops.
 """
 
@@ -159,28 +159,26 @@ def all_reduce_with_weight_prefetch(
     profile_run may trace with a prefill shape. The ordinary RowParallel
     path must call this through torch.ops so a later decode capture still
     evaluates the gate with its actual shape. Returning the reduction puts
-    the op on the real data path; no unused side-effect-only node is needed.
+    the op on the real data path; no unused, side-effect-only node is needed.
+    ``reduce_first`` remains in the registered op schema for existing callers;
+    both prefetch targets now use the same communication-first order.
     """
     size = _prefetch_size(weight, ratio)
     if size <= 0 or not 0 < output.shape[0] < MLP_PREFETCH_TOKEN_THRESHOLD:
         return tensor_model_parallel_all_reduce(output)
 
-    if reduce_first:
-        compute = torch_npu.npu.current_stream()
-        stream = prefetch_stream()
-        # Snapshot the MatMul boundary before submitting the collective.
-        # Prefetch must not wait for, or depend on, its in-place updates.
-        stream.wait_stream(compute)
-        output = tensor_model_parallel_all_reduce(output)
-        with npu_stream_switch(stream):
-            torch_npu.npu_prefetch(weight, None, size, 0)
-    else:
-        stream = _start_prefetch(weight, output, ratio)
-        output = tensor_model_parallel_all_reduce(output)
-    # Model-owned prefetches join after the consumer's AddRmsNorm. Standalone
-    # callers retain the join here because they have no matching norm op.
-    if not defer_join:
-        _finish_prefetch(stream)
+    # Submit the collective before notifying the prefetch stream. Recording
+    # a MatMul event here would put the prefetch notification first.
+    output = tensor_model_parallel_all_reduce(output)
+    compute = torch_npu.npu.current_stream()
+    stream = prefetch_stream()
+    stream.wait_stream(compute)
+    with npu_stream_switch(stream):
+        # The stream wait supplies the dependency. The tensor dependency is
+        # unused because the collective may update its output in-place.
+        torch_npu.npu_prefetch(weight, None, size, 0)
+    # Prefetch only warms L2; the reduction and later matmul can read weight
+    # directly even if the prefetch is still in flight.
     return output
 
 
@@ -209,11 +207,6 @@ def _start_prefetch(weight: torch.Tensor, dependency: torch.Tensor, ratio: float
     return stream
 
 
-def _finish_prefetch(stream):
-    if stream is not None:
-        torch_npu.npu.current_stream().wait_stream(stream)
-
-
 def prefetch_gemma_rms_norm(
     x: torch.Tensor,
     residual: torch.Tensor,
@@ -227,26 +220,20 @@ def prefetch_gemma_rms_norm(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     # Repeat the runtime eligibility check, not a Python trace-time token
     # decision. Other reductions retain the Norm-overlap fallback.
-    if join_existing_prefetch:
-        stream = (
-            prefetch_stream()
-            if _prefetch_size(weight, ratio) > 0 and 0 < x.shape[0] < MLP_PREFETCH_TOKEN_THRESHOLD
-            else None
-        )
-    else:
+    if not join_existing_prefetch:
         target = _attention_gate_up_target(attention_prefix) if attention_prefix else None
         prefetched = (
             target is not None
             and _prefetch_size(target[0], target[1]) > 0
             and 0 < x.shape[0] < MLP_PREFETCH_TOKEN_THRESHOLD
         )
-        stream = prefetch_stream() if prefetched else _start_prefetch(weight, x, ratio)
+        if not prefetched:
+            _start_prefetch(weight, x, ratio)
     scale = norm_weight if effective_norm_weight else 1.0 + norm_weight
     if enable_custom_op():
         output, _, residual_out = torch.ops._C_ascend.npu_add_rms_norm_bias(x, residual, scale, None, epsilon)
     else:
         output, _, residual_out = torch_npu.npu_add_rms_norm(x, residual, scale, epsilon)
-    _finish_prefetch(stream)
     return output, residual_out
 
 
@@ -265,27 +252,19 @@ def _prefetch_gemma_rms_norm_fake(
 
 
 def prefetch_swiglu(x: torch.Tensor, weight: torch.Tensor, ratio: float) -> torch.Tensor:
-    stream = _start_prefetch(weight, x, ratio)
-    output = torch_npu.npu_swiglu(x)
-    _finish_prefetch(stream)
-    return output
+    _start_prefetch(weight, x, ratio)
+    return torch_npu.npu_swiglu(x)
 
 
 def attention_gate_with_prefetch(
     attn_output: torch.Tensor, gate: torch.Tensor, weight: torch.Tensor, ratio: float
 ) -> torch.Tensor:
-    """Apply full_attention's output gate, then join o_proj's prefetch.
+    """Apply full_attention's output gate after o_proj prefetch was issued.
 
     triton_split_qkv_rmsnorm_mrope() issued that fetch before the attention
-    core. This is the last real computation before o_proj reads the weight, so
-    it is where the fence belongs -- the same issue/join split GDN uses for
-    linear_attn's out_proj. Returning the real gated result keeps the fence in
-    the compiled graph. The guard must match the issue site's.
+    core. The prefetch only warms L2, so o_proj need not wait for it to finish.
     """
-    output = attn_output * torch.sigmoid(gate)
-    if _prefetch_size(weight, ratio) > 0 and 0 < attn_output.shape[0] < MLP_PREFETCH_TOKEN_THRESHOLD:
-        _finish_prefetch(prefetch_stream())
-    return output
+    return attn_output * torch.sigmoid(gate)
 
 
 def _attention_gate_with_prefetch_fake(
@@ -305,23 +284,12 @@ def prefetch_gated_norm(
     ratio: float,
     num_tokens: int,
 ) -> torch.Tensor:
-    """Join out_proj prefetch launched inside the GDN core, after gated norm.
-
-    The real norm output keeps the join in the compiled graph. Token counts
-    refer to tokens, not the flattened token/head rows used by this norm.
-    """
+    """Apply gated norm after the GDN core launched out_proj prefetch."""
     from vllm_ascend.ops.layernorm import LayerNormFn
 
-    out = LayerNormFn.apply(
+    return LayerNormFn.apply(
         x, norm_weight, None, z, eps, None if group_size < 0 else group_size, norm_before_gate, True
     )
-    if (
-        ratio > 0
-        and weight.numel() * weight.element_size() * ratio >= 1
-        and 0 < num_tokens < MLP_PREFETCH_TOKEN_THRESHOLD
-    ):
-        _finish_prefetch(prefetch_stream())
-    return out
 
 
 def _prefetch_gated_norm_fake(

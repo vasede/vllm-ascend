@@ -23,7 +23,7 @@ from vllm.platforms import current_platform
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX
 
-from ..utils import super_kernel_scope, use_updatable_graph, weak_ref_tensors
+from ..utils import join_prefetch_stream_after_forward, super_kernel_scope, use_updatable_graph, weak_ref_tensors
 from .updatable_graph import (
     ContextSource,
     SharedSource,
@@ -211,6 +211,7 @@ class ACLGraphWrapper:
                         # `output` is managed by pytorch's aclgraph pool
                         with super_kernel_scope("full_model", self.enable_super_kernel):
                             output = self.runnable(*args, **kwargs)
+                        join_prefetch_stream_after_forward()
                         # Join offloader's copy stream after forward to avoid
                         # unjoined stream error. The last layer's start_prefetch
                         # forks copy_stream, but wait_prefetch only happens in

@@ -11,6 +11,7 @@ from vllm.forward_context import ForwardContext, override_forward_context
 from vllm_ascend.ascend_forward_context import _EXTRA_CTX, set_weight_prefetch_context
 from vllm_ascend.ops import mlp_weight_prefetch as prefetch
 from vllm_ascend.ops.linear import AscendRowParallelLinear
+from vllm_ascend.utils import join_prefetch_stream_after_forward
 from vllm_ascend.worker.v2.aclgraph_utils import ModelWithContext
 
 
@@ -58,6 +59,7 @@ def test_precomputed_prefetch_gemma_capture_and_reload():
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph):
         actual = compiled(x, residual, gemma_norm_weight(norm))
+        join_prefetch_stream_after_forward()
     ptr = norm._ascend_effective_weight.data_ptr()
     for _ in range(3):
         torch.npu.synchronize()
@@ -106,7 +108,8 @@ def test_prefetch_survives_prefill_compile_and_decode_capture(monkeypatch, reduc
     issued.clear()
     with torch.npu.graph(graph):
         actual = compiled(x, weight)
-    assert issued == [(weight.numel() * weight.element_size(), reduce_first)]
+        join_prefetch_stream_after_forward()
+    assert issued == [(weight.numel() * weight.element_size(), True)]
     for _ in range(3):
         x.copy_(torch.randn_like(x))
         graph.replay()
@@ -119,8 +122,8 @@ def test_prefetch_survives_prefill_compile_and_decode_capture(monkeypatch, reduc
 
 @pytest.mark.parametrize("reduce_first", [False, True])
 @torch.inference_mode()
-def test_weight_prefetch_joins_after_norm_in_decode_graph(monkeypatch, reduce_first):
-    """Both gate/up and next-layer QKV joins survive decode graph capture."""
+def test_weight_prefetch_rejoins_at_capture_end(monkeypatch, reduce_first):
+    """Both gate/up and next-layer QKV prefetches survive graph capture."""
     monkeypatch.setattr(prefetch, "tensor_model_parallel_all_reduce", lambda x: x + 1)
     weight = torch.randn(128, 64, device="npu", dtype=torch.bfloat16)
     scale = torch.ones(64, device="npu", dtype=torch.bfloat16)
@@ -160,6 +163,7 @@ def test_weight_prefetch_joins_after_norm_in_decode_graph(monkeypatch, reduce_fi
     issued.clear()
     with torch.npu.graph(graph):
         actual = compiled(x, residual, scale)
+        join_prefetch_stream_after_forward()
     assert issued == [weight.numel() * weight.element_size()]
     for _ in range(3):
         x.copy_(torch.randn_like(x))
@@ -248,6 +252,7 @@ def test_v2_model_context_prefetch_compile_capture_replay(monkeypatch, enabled):
         issued.clear()
         with torch.npu.graph(graph):
             actual = wrapped(x)
+            join_prefetch_stream_after_forward()
         expected_issues = [weight.numel() * weight.element_size()] if enabled else []
         assert issued == expected_issues
         assert _EXTRA_CTX.model_instance is (model if enabled else None)

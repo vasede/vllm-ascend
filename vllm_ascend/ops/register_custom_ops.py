@@ -142,6 +142,8 @@ def _routed_output_is_reduced(layer_name: str) -> bool:
 def _prefetch_preprocess_impl(
     weight: torch.Tensor, start_flag: torch.Tensor | None, max_weight_size: int
 ) -> torch.Tensor:
+    from vllm_ascend.ops.weight_prefetch import maybe_npu_prefetch
+
     calculation_stream = torch_npu.npu.current_stream()
     weight_prefetch_stream = prefetch_stream()
     weight_prefetch_stream.wait_stream(calculation_stream)
@@ -156,9 +158,7 @@ def _prefetch_preprocess_impl_fake(
     return weight if start_flag is None else start_flag
 
 def _prefetch_postprocess_impl(stop_flag: torch.Tensor) -> torch.Tensor:
-    calculation_stream = torch_npu.npu.current_stream()
-    weight_prefetch_stream = prefetch_stream()
-    calculation_stream.wait_stream(weight_prefetch_stream)
+    # Prefetch only warms L2; consumers can read the weight without waiting.
     return stop_flag
 
 def _prefetch_postprocess_impl_fake(stop_flag: torch.Tensor) -> torch.Tensor:

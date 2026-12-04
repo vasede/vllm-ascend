@@ -17,7 +17,7 @@ from vllm_ascend.compilation.acl_graph import (
 )
 from vllm_ascend.compilation.updatable_graph import UpdatableGraph
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
-from vllm_ascend.utils import super_kernel_scope, weak_ref_tensor, weak_ref_tensors
+from vllm_ascend.utils import join_prefetch_stream_after_forward, super_kernel_scope, weak_ref_tensor, weak_ref_tensors
 from vllm_ascend.worker.v2.attn_utils import ring_state_update_skipped
 
 
@@ -201,6 +201,7 @@ def torch_npu_graph_wrapper(*args, **kwargs):
     try:
         with torch.npu.graph(*args, **kwargs), super_kernel_scope("full_model", enable_super_kernel):
             yield
+            join_prefetch_stream_after_forward()
         if enable_super_kernel and graph is not None:
             graph.super_kernel_optimize(
                 optimize_options={

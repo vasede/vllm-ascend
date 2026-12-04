@@ -28,7 +28,7 @@ from vllm.logger import logger
 from vllm.platforms import current_platform
 from vllm.v1.worker.encoder_cudagraph import BudgetGraphMetadata, EncoderCudaGraphManager
 
-from vllm_ascend.utils import weak_ref_tensors
+from vllm_ascend.utils import join_prefetch_stream_after_forward, weak_ref_tensors
 
 # ---------------------------------------------------------------------------
 # Per–encoder-budget ACL graph bookkeeping (ViT FIA tasks)
@@ -301,6 +301,7 @@ class EncoderAclGraphManager(EncoderCudaGraphManager):
             torch.npu.graph(graph, self.graph_pool),
         ):
             output = weak_ref_tensors(self.model.encoder_cudagraph_forward(dict(values), path=path))
+            join_prefetch_stream_after_forward()
 
         graph_meta = BudgetGraphMetadata(
             token_budget=token_budget,

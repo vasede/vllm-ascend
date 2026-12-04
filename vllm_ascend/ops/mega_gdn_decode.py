@@ -275,18 +275,7 @@ def ascend_gdn_core_with_norm(
     fused = layer._forward_core(qkv, b, a, output, mega_z=z)
     method = get_weight_prefetch_method()
     ratio = float(method.attn.prefetch_ratio.get("o", 0)) if method is not None and method.attn.enable else 0.0
-    if fused:
-        # The usual gated-norm op owns this join; mega already did the norm.
-        from vllm_ascend.ops.mlp_weight_prefetch import MLP_PREFETCH_TOKEN_THRESHOLD, _finish_prefetch, _prefetch_size
-        from vllm_ascend.utils import prefetch_stream
-
-        if (
-            ratio > 0
-            and _prefetch_size(layer.out_proj.weight, ratio) > 0
-            and 0 < qkv.shape[0] < MLP_PREFETCH_TOKEN_THRESHOLD
-        ):
-            _finish_prefetch(prefetch_stream())
-    else:
+    if not fused:
         flat = output.reshape(-1, output.shape[-1])
         z_flat = z.reshape(-1, z.shape[-1])
         if ratio > 0:

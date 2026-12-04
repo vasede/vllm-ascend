@@ -656,6 +656,21 @@ def prefetch_stream() -> torch.npu.Stream:
     return _PREFETCH_STREAM
 
 
+def join_prefetch_stream_after_forward() -> None:
+    """Join the prefetch stream once at capture end to close the ACL graph.
+
+    Individual matmuls need no completion fence because prefetch only warms
+    L2. ACL graph capture still requires every child stream to rejoin its
+    origin stream before capture_end.
+    """
+    if _PREFETCH_STREAM is None:
+        return
+    with npu_stream_switch(_PREFETCH_STREAM):
+        used_in_capture = torch_npu.npu.is_current_stream_capturing()
+    if used_in_capture:
+        torch_npu.npu.current_stream().wait_stream(_PREFETCH_STREAM)
+
+
 def set_weight_prefetch_method(weight_prefetch_config: WeightPrefetchConfig):
     global _WEIGHT_PREFETCH_METHOD
     if _WEIGHT_PREFETCH_METHOD is None:

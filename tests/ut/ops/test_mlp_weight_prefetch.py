@@ -31,8 +31,12 @@ def prefetch_runtime(monkeypatch):
     """Exercise the real custom-op body with CPU tensors and recorded fences."""
     events = []
     requests = []
+    def notify_prefetch(current):
+        assert current is compute
+        events.append("fork")
+
     compute = SimpleNamespace(wait_stream=lambda stream: events.append("join"))
-    stream = SimpleNamespace(wait_stream=lambda current: events.append("fork"))
+    stream = SimpleNamespace(wait_stream=notify_prefetch)
 
     def reduce(x):
         events.append("reduce")
@@ -64,18 +68,17 @@ def test_runtime_token_gate_and_fence_order(prefetch_runtime, tokens, reduce_fir
     actual = torch.ops.vllm.all_reduce_with_weight_prefetch(x, weight, 1.0, reduce_first)
     torch.testing.assert_close(actual, x + 2, rtol=0, atol=0)
     if 0 < tokens < 500:
-        middle = ["reduce", "prefetch"] if reduce_first else ["prefetch", "reduce"]
-        assert events == ["fork", *middle, "join"]
+        assert events == ["reduce", "fork", "prefetch"]
         assert len(requests) == 1
         assert requests[0][0] is weight
-        assert requests[0][1] is (None if reduce_first else x)
+        assert requests[0][1] is None
     else:
         assert events == ["reduce"]
         assert not requests
 
 
 @pytest.mark.parametrize("ratio", [0.0, 1.0])
-def test_attention_prefetch_joins_after_add_rms_norm(prefetch_runtime, monkeypatch, ratio):
+def test_attention_prefetch_does_not_wait_after_add_rms_norm(prefetch_runtime, monkeypatch, ratio):
     events, requests = prefetch_runtime
     weight = torch.empty(16, 8)
     monkeypatch.setattr(prefetch, "_attention_gate_up_target", lambda prefix: (weight, ratio))
@@ -92,7 +95,7 @@ def test_attention_prefetch_joins_after_add_rms_norm(prefetch_runtime, monkeypat
         reduced, x, torch.ones(8), weight, 1e-6, ratio, "model.layers.0.self_attn.o_proj"
     )
     if ratio:
-        assert events == ["fork", "prefetch", "reduce", "norm", "join"]
+        assert events == ["reduce", "fork", "prefetch", "norm"]
         assert len(requests) == 1
     else:
         assert events == ["reduce", "norm"]
@@ -100,7 +103,7 @@ def test_attention_prefetch_joins_after_add_rms_norm(prefetch_runtime, monkeypat
 
 
 @pytest.mark.parametrize("ratio", [0.0, 1.0])
-def test_next_qkv_prefetch_joins_after_input_norm(prefetch_runtime, monkeypatch, ratio):
+def test_next_qkv_prefetch_does_not_wait_after_input_norm(prefetch_runtime, monkeypatch, ratio):
     events, requests = prefetch_runtime
     weight = torch.empty(16, 8)
     monkeypatch.setattr(prefetch, "enable_custom_op", lambda: False)
@@ -114,12 +117,30 @@ def test_next_qkv_prefetch_joins_after_input_norm(prefetch_runtime, monkeypatch,
     reduced = torch.ops.vllm.all_reduce_with_weight_prefetch(x, weight, ratio, True, True)
     prefetch.prefetch_gemma_rms_norm(reduced, x, torch.ones(8), weight, 1e-6, ratio, "", True, True)
     if ratio:
-        assert events == ["fork", "reduce", "prefetch", "norm", "join"]
+        assert events == ["reduce", "fork", "prefetch", "norm"]
         assert len(requests) == 1
         assert requests[0][1] is None
     else:
         assert events == ["reduce", "norm"]
         assert not requests
+
+
+def test_generic_prefetch_keeps_issue_fence_without_completion_wait(monkeypatch):
+    from vllm_ascend.ops import register_custom_ops
+
+    events = []
+    compute = SimpleNamespace(wait_stream=lambda stream: events.append("join"))
+    stream = SimpleNamespace(wait_stream=lambda current: events.append("fork"))
+    monkeypatch.setattr(register_custom_ops.torch_npu.npu, "current_stream", lambda: compute)
+    monkeypatch.setattr(register_custom_ops, "prefetch_stream", lambda: stream)
+    monkeypatch.setattr(register_custom_ops, "npu_stream_switch", lambda unused: nullcontext())
+    monkeypatch.setattr(register_custom_ops.torch_npu, "npu_prefetch", lambda *args: events.append("prefetch"))
+
+    weight = torch.empty(16, 8)
+    start_flag = torch.empty(1, 8)
+    assert register_custom_ops._prefetch_preprocess_impl(weight, start_flag, 64) is start_flag
+    assert register_custom_ops._prefetch_postprocess_impl(start_flag) is start_flag
+    assert events == ["fork", "prefetch"]
 
 
 @pytest.mark.parametrize("ratio", [0.0, 0.5, 1.0])
