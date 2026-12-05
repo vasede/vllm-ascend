@@ -84,7 +84,7 @@ def test_hccl_notify_prefetch_notify_hccl_wait(prefetch_runtime, monkeypatch, re
     events, requests = prefetch_runtime
     communicator = NPUCommunicator.__new__(NPUCommunicator)
     communicator.device_group = object()
-    communicator.oop_all_reduce = None
+    communicator._direct_all_reduce = None
     group = SimpleNamespace(world_size=2, device_communicator=communicator)
     monkeypatch.setattr(prefetch.torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(prefetch, "get_tp_group", lambda: group)
@@ -107,6 +107,66 @@ def test_hccl_notify_prefetch_notify_hccl_wait(prefetch_runtime, monkeypatch, re
     actual = prefetch.all_reduce_with_weight_prefetch(x, weight, 1.0, reduce_first)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     assert events == ["comm_notify", "fork", "prefetch", "comm_wait"]
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize(("outplace", "share_event"), [(True, False), (True, True), (False, True)])
+def test_all_reduce_and_prefetch_share_producer_event(prefetch_runtime, monkeypatch, outplace, share_event):
+    from vllm_ascend.distributed.device_communicators.hccl_outplace_ar import HcclOutOfPlaceAllReduce
+    from vllm_ascend.distributed.device_communicators.npu_communicator import NPUCommunicator
+
+    events, requests = prefetch_runtime
+    producer = prefetch.torch_npu.npu.current_stream()
+    ready = object()
+
+    def record_event():
+        events.append("record")
+        return ready
+
+    producer.record_event = record_event
+
+    def wait_collective(source):
+        assert source is (ready if share_event else producer)
+        events.append("comm_fork")
+
+    def wait_prefetch(source):
+        assert source is ready
+        events.append("prefetch_wait_event")
+
+    prefetch.prefetch_stream().wait_event = wait_prefetch
+    collective = SimpleNamespace(wait_event=wait_collective, wait_stream=wait_collective, npu_stream=1)
+    x = torch.randn(1, 8)
+    result = torch.empty_like(x) if outplace else x
+
+    def reduce(send, recv, count, *args):
+        assert send.value == x.data_ptr()
+        assert recv.value == result.data_ptr()
+        assert (recv.value != send.value) == outplace
+        assert count == x.numel()
+        result.copy_(x + 2)
+        events.append("comm_notify")
+
+    monkeypatch.setattr(prefetch.torch.npu, "device", lambda _: nullcontext())
+    monkeypatch.setattr(prefetch.torch.npu, "current_stream", lambda *args: producer)
+    monkeypatch.setattr(prefetch.torch.Tensor, "record_stream", lambda *args: None)
+    communicator = NPUCommunicator.__new__(NPUCommunicator)
+    communicator._allreduce_outplace = outplace
+    communicator._direct_all_reduce = HcclOutOfPlaceAllReduce(
+        SimpleNamespace(hcclAllReduce=reduce), 1, collective, x.device, share_prefetch_event=share_event
+    )
+    monkeypatch.setattr(communicator._direct_all_reduce, "accepts", lambda _: True)
+    monkeypatch.setattr(prefetch.torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(prefetch, "get_tp_group", lambda: SimpleNamespace(world_size=2, device_communicator=communicator))
+    monkeypatch.setattr(prefetch.torch, "empty_like", lambda _: result)
+    x_before = x.clone()
+    actual = prefetch.all_reduce_with_weight_prefetch(x, torch.empty(16, 8), 1.0, False)
+    assert actual is result
+    torch.testing.assert_close(actual, x_before + 2, rtol=0, atol=0)
+    torch.testing.assert_close(x, x_before if outplace else x_before + 2, rtol=0, atol=0)
+    if share_event:
+        assert events == ["record", "comm_fork", "comm_notify", "prefetch_wait_event", "prefetch", "join"]
+    else:
+        assert events == ["comm_fork", "comm_notify", "fork", "prefetch", "join"]
     assert len(requests) == 1
 
 

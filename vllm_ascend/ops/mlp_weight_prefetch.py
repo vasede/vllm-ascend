@@ -168,10 +168,12 @@ def all_reduce_with_weight_prefetch(
     if size <= 0 or not 0 < output.shape[0] < MLP_PREFETCH_TOKEN_THRESHOLD:
         return tensor_model_parallel_all_reduce(output)
 
-    def launch_prefetch() -> None:
-        compute = torch_npu.npu.current_stream()
+    def launch_prefetch(ready: torch.npu.Event | None = None) -> None:
         stream = prefetch_stream()
-        stream.wait_stream(compute)
+        if ready is None:
+            stream.wait_stream(torch_npu.npu.current_stream())
+        else:
+            stream.wait_event(ready)
         with npu_stream_switch(stream):
             # The stream wait supplies the dependency. The tensor dependency
             # is unused because the collective may update output in-place.

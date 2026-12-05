@@ -630,6 +630,8 @@ class AscendConfig:
     #
     #   --additional-config '{"allreduce_outplace": true}'
     allreduce_outplace: bool = False
+    # Share the producer event between the collective and prefetch streams.
+    share_allreduce_prefetch_event: bool = False
     # Opt in to the CANN ops-transformer Flash Attention backend for A5
     # non-MLA, non-sparse full-attention layers. Validated at backend selection.
     #   --additional-config '{"enable_flash_attn": true}'

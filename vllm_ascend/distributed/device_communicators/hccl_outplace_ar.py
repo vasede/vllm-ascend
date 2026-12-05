@@ -15,7 +15,7 @@
 # limitations under the License.
 #
 
-"""Out-of-place NPU all-reduce fast path on top of an existing process group.
+"""Direct NPU all-reduce on top of an existing process group.
 
 Why this exists
 ---------------
@@ -104,7 +104,7 @@ def _tensor_in_base_format(tensor: torch.Tensor) -> bool:
 
 
 class HcclOutOfPlaceAllReduce:
-    """Direct ``HcclAllReduce`` with a fresh receive buffer per call.
+    """Direct ``HcclAllReduce`` with an optional in-place receive buffer.
 
     The communicator handle and collective stream are borrowed from the
     process group; this object never destroys them.
@@ -116,11 +116,14 @@ class HcclOutOfPlaceAllReduce:
         comm_handle: int,
         coll_stream: torch.npu.Stream,
         device: torch.device,
+        *,
+        share_prefetch_event: bool = False,
     ) -> None:
         self._lib = hccl_lib
         self._comm = comm_handle
         self._coll_stream = coll_stream
         self.device = device
+        self._share_prefetch_event = share_prefetch_event
 
     # ------------------------------------------------------------------ #
     # construction
@@ -131,6 +134,8 @@ class HcclOutOfPlaceAllReduce:
         group: dist.ProcessGroup,
         device: Any,
         rank_in_group: int,
+        *,
+        share_prefetch_event: bool = False,
     ) -> "HcclOutOfPlaceAllReduce | None":
         """Create the fast path, or return ``None`` when unavailable."""
         device = _normalize_device(device)
@@ -139,7 +144,7 @@ class HcclOutOfPlaceAllReduce:
             backend = group._get_backend(device)
         except Exception as exc:  # noqa: BLE001
             logger.warning_once(
-                "allreduce_outplace stays disabled: cannot get the HCCL backend (%s).", exc
+                "Direct HCCL all-reduce stays disabled: cannot get the HCCL backend (%s).", exc
             )
             return None
 
@@ -150,7 +155,7 @@ class HcclOutOfPlaceAllReduce:
             get_stream_id = getattr(backend, "_get_stream_id", None)
         if missing or not callable(get_stream_id):
             logger.warning_once(
-                "allreduce_outplace stays disabled: this torch_npu build lacks "
+                "Direct HCCL all-reduce stays disabled: this torch_npu build lacks "
                 "ProcessGroupHCCL accessors (missing: %s, stream accessor: %s).",
                 tuple(missing) if missing else "none",
                 "yes" if callable(get_stream_id) else "no",
@@ -161,7 +166,7 @@ class HcclOutOfPlaceAllReduce:
             hccl_lib = HCCLLibrary()
         except Exception as exc:  # noqa: BLE001
             logger.warning_once(
-                "allreduce_outplace stays disabled: cannot load libhccl (%s).", exc
+                "Direct HCCL all-reduce stays disabled: cannot load libhccl (%s).", exc
             )
             return None
 
@@ -193,15 +198,21 @@ class HcclOutOfPlaceAllReduce:
                 )
         except Exception as exc:  # noqa: BLE001
             logger.warning_once(
-                "allreduce_outplace stays disabled: borrowing from the process group failed (%s).", exc
+                "Direct HCCL all-reduce stays disabled: borrowing from the process group failed (%s).", exc
             )
             return None
 
         logger.info_once(
-            "Out-of-place NPU all-reduce fast path is ON "
+            "Direct NPU all-reduce is available "
             "(borrowed ProcessGroupHCCL communicator, dedicated collective stream)."
         )
-        return cls(hccl_lib, comm_handle, coll_stream, device)
+        return cls(
+            hccl_lib,
+            comm_handle,
+            coll_stream,
+            device,
+            share_prefetch_event=share_prefetch_event,
+        )
 
     # ------------------------------------------------------------------ #
     # eligibility
@@ -218,27 +229,38 @@ class HcclOutOfPlaceAllReduce:
     # ------------------------------------------------------------------ #
     # collective
     # ------------------------------------------------------------------ #
-    def all_reduce(self, tensor: torch.Tensor, *, before_wait: Callable[[], None] | None = None) -> torch.Tensor:
-        """Reduce-sum ``tensor`` across the group into a *new* tensor."""
+    def all_reduce(
+        self,
+        tensor: torch.Tensor,
+        *,
+        before_wait: Callable[[torch.npu.Event | None], None] | None = None,
+        inplace: bool = False,
+    ) -> torch.Tensor:
+        """Reduce-sum across the group, preserving the requested buffer semantics."""
         if self._comm is None:
             raise RuntimeError("HcclOutOfPlaceAllReduce already shut down")
 
-        out = torch.empty_like(tensor)
+        out = tensor if inplace else torch.empty_like(tensor)
         if tensor.numel() == 0:
             if before_wait is not None:
-                before_wait()
+                before_wait(None)
             return out
 
         with torch.npu.device(self.device):
             compute_stream = torch.npu.current_stream(self.device)
+            ready = None
             if compute_stream != self._coll_stream:
-                # Order the collective after everything already queued by
-                # the caller, and the caller after the collective.
-                self._coll_stream.wait_stream(compute_stream)
+                if before_wait is not None and self._share_prefetch_event:
+                    # Both streams start from the same producer boundary.
+                    ready = compute_stream.record_event()
+                    self._coll_stream.wait_event(ready)
+                else:
+                    self._coll_stream.wait_stream(compute_stream)
             # Pin both buffers against the caching allocator until the
             # collective stream is done with them.
             tensor.record_stream(self._coll_stream)
-            out.record_stream(self._coll_stream)
+            if out is not tensor:
+                out.record_stream(self._coll_stream)
 
             # Read ``npu_stream`` at call time, after the event/allocator
             # work above: the torch_npu getter drains the host task queue
@@ -253,10 +275,12 @@ class HcclOutOfPlaceAllReduce:
                 hcclComm_t(self._comm),
                 aclrtStream_t(self._coll_stream.npu_stream),
             )
-            if before_wait is not None:
-                before_wait()
-            if compute_stream != self._coll_stream:
-                compute_stream.wait_stream(self._coll_stream)
+            try:
+                if before_wait is not None:
+                    before_wait(ready)
+            finally:
+                if compute_stream != self._coll_stream:
+                    compute_stream.wait_stream(self._coll_stream)
         return out
 
     # ------------------------------------------------------------------ #

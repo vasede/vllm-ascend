@@ -64,60 +64,58 @@ class NPUCommunicator(DeviceCommunicatorBase):
         self.fi_pcie_ipc_ar_comm = None
         self.all2all_manager = _NpuAll2AllManager()
 
-        # Opt-in out-of-place all-reduce fast path
-        # (--additional-config '{"allreduce_outplace": true}', off by default).
-        # The default path reduces in place; the fast path issues a direct
-        # HcclAllReduce into a fresh receive buffer on the process group's
-        # borrowed communicator/collective stream. See hccl_outplace_ar.py.
-        self.oop_all_reduce = None
-        if self.world_size > 1 and _allreduce_outplace_requested():
+        self._allreduce_outplace, share_prefetch_event = _direct_allreduce_options()
+        self._direct_all_reduce = None
+        if self.world_size > 1 and (self._allreduce_outplace or share_prefetch_event):
             from vllm_ascend.distributed.device_communicators.hccl_outplace_ar import (
                 HcclOutOfPlaceAllReduce,
             )
 
             # HCCL communicator lookup is indexed by the group-local rank,
             # not the global rank (they differ when the group is not world).
-            self.oop_all_reduce = HcclOutOfPlaceAllReduce.build(
+            self._direct_all_reduce = HcclOutOfPlaceAllReduce.build(
                 group=self.device_group,
                 device=self.device,
                 rank_in_group=self.rank_in_group,
+                share_prefetch_event=share_prefetch_event,
             )
 
     def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
         # Per-call eligibility keeps unusual dtypes/layouts on the default
         # in-place path instead of failing the request.
-        if self.oop_all_reduce is not None and self.oop_all_reduce.accepts(input_):
-            return self.oop_all_reduce.all_reduce(input_)
+        direct = self._direct_all_reduce
+        if self._allreduce_outplace and direct is not None and direct.accepts(input_):
+            return direct.all_reduce(input_)
         return super().all_reduce(input_)
 
-    def all_reduce_with_prefetch(self, input_: torch.Tensor, launch_prefetch: Callable[[], None]) -> torch.Tensor:
+    def all_reduce_with_prefetch(
+        self, input_: torch.Tensor, launch_prefetch: Callable[[torch.npu.Event | None], None]
+    ) -> torch.Tensor:
         """Notify the prefetch stream after HCCL launch but before its wait."""
-        if self.oop_all_reduce is not None and self.oop_all_reduce.accepts(input_):
-            return self.oop_all_reduce.all_reduce(input_, before_wait=launch_prefetch)
+        direct = self._direct_all_reduce
+        if direct is not None and direct.accepts(input_):
+            return direct.all_reduce(input_, before_wait=launch_prefetch, inplace=not self._allreduce_outplace)
 
         work = dist.all_reduce(input_, group=self.device_group, async_op=True)
         try:
-            launch_prefetch()
+            launch_prefetch(None)
         finally:
             work.wait()
         return input_
 
     def destroy(self) -> None:
-        if self.oop_all_reduce is not None:
-            self.oop_all_reduce.shutdown()
-            self.oop_all_reduce = None
+        if self._direct_all_reduce is not None:
+            self._direct_all_reduce.shutdown()
+            self._direct_all_reduce = None
         super().destroy()
 
 
-def _allreduce_outplace_requested() -> bool:
-    """Defensive read: the Ascend config may not be initialised yet when the
-    communicator is constructed, and "config unavailable" must mean "off"."""
+def _direct_allreduce_options() -> tuple[bool, bool]:
     try:
         from vllm_ascend.ascend_config import get_ascend_config
 
-        return bool(get_ascend_config().allreduce_outplace)
+        config = get_ascend_config()
+        return config.allreduce_outplace, config.share_allreduce_prefetch_event
     except Exception as exc:  # noqa: BLE001
-        logger.warning_once(
-            "allreduce_outplace stays disabled: Ascend config unreadable (%s).", exc
-        )
-        return False
+        logger.warning_once("Direct HCCL all-reduce stays disabled: Ascend config unreadable (%s).", exc)
+        return False, False
