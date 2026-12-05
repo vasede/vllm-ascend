@@ -53,6 +53,7 @@ from vllm_ascend.ops.mega_gdn_decode import (
     run_mega_gdn_decode,
     supports_mega_gdn_decode,
 )
+from vllm_ascend.ops.qwen_notify_ranges import mark
 from vllm_ascend.ops.shared_quant_proj import project_with_shared_quant
 from vllm_ascend.ops.triton.fla.chunk import chunk_gated_delta_rule
 from vllm_ascend.ops.triton.fla.fused_qkvzba_split_reshape import fused_qkvzba_split_reshape_cat
@@ -667,7 +668,9 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                             dtype=hidden_states.dtype,
                             device=hidden_states.device,
                         )
+                        mark(getattr(self, "_sk_incoming", None), begin=False)
                         torch.ops.vllm.ascend_gdn_core_with_projection(mixed_qkvz, ba, core_attn_out, self.prefix)
+                        mark(getattr(self, "_sk_outgoing", None), begin=True)
                         out, _ = self.out_proj(core_attn_out.flatten(-2))
                         if output is not None:
                             output[:num_tokens] = out
@@ -705,8 +708,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             device=hidden_states.device,
         )
 
+        mark(getattr(self, "_sk_incoming", None), begin=False)
         if mega_gdn_decode_enabled() and self.num_spec == 0:
             torch.ops.vllm.ascend_gdn_core_with_norm(mixed_qkv, z, b, a, core_attn_out, self.prefix)
+            mark(getattr(self, "_sk_outgoing", None), begin=True)
             out, _ = self.out_proj(core_attn_out.flatten(-2))
             if output is not None:
                 output[:num_tokens] = out
@@ -752,6 +757,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             core_attn_out = self.norm(core_attn_out, z)
         core_attn_out = core_attn_out.reshape(z_shape_og)
         core_attn_out = rearrange(core_attn_out, "... h d -> ... (h d)")
+        mark(getattr(self, "_sk_outgoing", None), begin=True)
         out, _ = self.out_proj(core_attn_out)
         if output is not None:
             output[:num_tokens] = out

@@ -122,6 +122,7 @@ class AscendCompilationConfig:
     enable_npugraph_ex: bool = True
     enable_static_kernel: bool = False
     enable_super_kernel: bool = False
+    qwen27b_notify_ranges: bool = False
     fuse_norm_quant: bool = True
     fuse_qknorm_rope: bool = True
     fuse_muls_add: bool = True
@@ -827,6 +828,18 @@ class AscendConfig:
     # the max_num_batched_tokens that sequence-parallel writeback corrected).
     def derive_and_validate(self, vllm_config: VllmConfig) -> AscendConfig:
         vc = vllm_config
+        if self.ascend_compilation_config.qwen27b_notify_ranges:
+            text = vc.model_config.hf_text_config
+            layout = ["linear_attention"] * 3 + ["full_attention"]
+            if not (
+                self.ascend_compilation_config.enable_super_kernel
+                and text.model_type == "qwen3_5_text"
+                and text.hidden_size == 5120
+                and list(text.layer_types) == layout * 16
+                and vc.parallel_config.pipeline_parallel_size == 1
+                and vc.speculative_config is None
+            ):
+                raise ValueError("qwen27b_notify_ranges requires Qwen3.5-27B, SuperKernel, PP=1 and no speculation")
         self._validate_ffn_weight_layout(vc)
         engram_config = getattr(vc, "engram_config", None)
         if (

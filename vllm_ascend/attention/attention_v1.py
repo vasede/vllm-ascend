@@ -65,6 +65,7 @@ from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.attention_fence import attention_transfer_window
 from vllm_ascend.utils import MINIMAX_M3_FP8_KV_CACHE_BLOCK_SIZE, is_minimax_m3_fp8_kv_cache
+from vllm_ascend.ops.qwen_notify_ranges import mark
 
 # default max value of sliding window size
 SWA_INT_MAX = 2147483647
@@ -1165,6 +1166,8 @@ class AscendAttentionBackendImpl(AttentionImpl):
         if self.key_cache is None:
             self.key_cache, self.value_cache = kv_cache[0], kv_cache[1]
 
+        scatter_range = getattr(self, "_sk_scatter_range", None)
+        mark(scatter_range, begin=True)
         DeviceOperator.reshape_and_cache(
             key=key,
             value=value,
@@ -1173,6 +1176,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
             slot_mapping=slot_mapping,
             use_bnsd=self.use_bnsd_kv_cache,
         )
+        mark(scatter_range, begin=False)
 
     def reshape_and_cache(
         self,
@@ -1199,6 +1203,8 @@ class AscendAttentionBackendImpl(AttentionImpl):
             # quick fix to make sure slots is int32 for cross attention case.
             # see: https://github.com/vllm-project/vllm/blob/ce88756b967c2c5006746a424c15dd59a284ed8c/vllm/model_executor/layers/attention/cross_attention.py#L117
             slots_to_cache = slots[: attn_metadata.num_actual_tokens] if not encoder_decoder else slots.to(torch.int32)
+            scatter_range = getattr(self, "_sk_scatter_range", None)
+            mark(scatter_range, begin=True)
             DeviceOperator.reshape_and_cache(
                 key=key_to_cache,
                 value=value_to_cache,
@@ -1207,6 +1213,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
                 slot_mapping=slots_to_cache,
                 use_bnsd=self.use_bnsd_kv_cache,
             )
+            mark(scatter_range, begin=False)
             notify_kv_cache_written()
         return query, key, value, output
 
