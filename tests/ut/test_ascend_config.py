@@ -595,6 +595,16 @@ class TestAscendConfig(TestBase):
         with self.assertRaisesRegex(ValueError, "Super kernel generation requires static kernel to be enabled"):
             AscendCompilationConfig(enable_static_kernel=False, enable_super_kernel=True)
 
+    def test_batched_super_kernel_tail_reset_requires_v2_and_super_kernel(self):
+        for super_kernel, v2 in ((False, True), (True, False)):
+            config = SimpleNamespace(
+                ascend_compilation_config=SimpleNamespace(
+                    batch_super_kernel_tail_reset=True, enable_super_kernel=super_kernel
+                )
+            )
+            with self.assertRaisesRegex(ValueError, "requires SuperKernel and the V2"):
+                AscendConfig.derive_and_validate(config, SimpleNamespace(use_v2_model_runner=v2))
+
     @_clean_up_ascend_config
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_init_ascend_config_rejects_mooncake_c8_kv_cache_consumer(self, mock_fix_incompatible_config):

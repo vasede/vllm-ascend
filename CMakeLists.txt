@@ -130,6 +130,26 @@ if(HAVE_ACLRT_GET_PHY_DEV_ID_BY_USER_DEV_ID)
   target_compile_definitions(vllm_ascend_C PRIVATE CANN_DEVICE_ID_MAPPING)
 endif()
 
+# Newer CANN headers are required only for the opt-in SuperKernel tail edit.
+check_cxx_source_compiles("
+  #include <acl/acl_rt.h>
+  int main() {
+    aclmdlRITaskParams params = {};
+    (void)params.valueWriteTaskParams.devAddr;
+    (void)&aclmdlRICaptureGetInfo;
+    (void)&aclmdlRIGetStreams;
+    (void)&aclmdlRIGetTasksByStream;
+    (void)&aclmdlRITaskGetType;
+    (void)&aclmdlRITaskGetParams;
+    (void)&aclmdlRITaskDisable;
+    (void)&aclmdlRIUpdate;
+    return 0;
+  }
+" HAVE_ACL_GRAPH_EDIT)
+if(HAVE_ACL_GRAPH_EDIT)
+  target_compile_definitions(vllm_ascend_C PRIVATE VLLM_ASCEND_HAS_ACL_GRAPH_EDIT)
+endif()
+
 if(DEFINED VLLM_ASCEND_ENABLE_BATCH_MEMCPY)
   if("${VLLM_ASCEND_ENABLE_BATCH_MEMCPY}" STREQUAL "1")
     message(STATUS "aclrtMemcpyBatchAsync: force enabled via VLLM_ASCEND_ENABLE_BATCH_MEMCPY=1")

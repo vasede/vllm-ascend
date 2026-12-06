@@ -123,6 +123,8 @@ class AscendCompilationConfig:
     enable_static_kernel: bool = False
     enable_super_kernel: bool = False
     qwen27b_notify_ranges: bool = False
+    # Replace graph-tail flag writes with one reset kernel after each V2 replay.
+    batch_super_kernel_tail_reset: bool = False
     fuse_norm_quant: bool = True
     fuse_qknorm_rope: bool = True
     fuse_muls_add: bool = True
@@ -830,6 +832,9 @@ class AscendConfig:
     # the max_num_batched_tokens that sequence-parallel writeback corrected).
     def derive_and_validate(self, vllm_config: VllmConfig) -> AscendConfig:
         vc = vllm_config
+        if self.ascend_compilation_config.batch_super_kernel_tail_reset:
+            if not (self.ascend_compilation_config.enable_super_kernel and vc.use_v2_model_runner):
+                raise ValueError("batch_super_kernel_tail_reset requires SuperKernel and the V2 model runner")
         if self.ascend_compilation_config.qwen27b_notify_ranges:
             text = vc.model_config.hf_text_config
             layout = ["linear_attention"] * 3 + ["full_attention"]

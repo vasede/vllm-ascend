@@ -49,3 +49,30 @@ def test_v2_utils_context_managers_switch_and_restore():
         weak_ref.assert_any_call("graph")
         weak_ref.assert_any_call("draft")
         assert weak_ref.call_count == 2
+
+
+def test_batched_tail_reset_preserves_optimize_then_install_order():
+    from unittest.mock import call
+
+    sequence = MagicMock()
+    graph = MagicMock()
+    tail = MagicMock()
+    sequence.attach_mock(tail.capture_handle, "capture_handle")
+    sequence.attach_mock(graph.super_kernel_optimize, "optimize")
+    sequence.attach_mock(tail.install, "install")
+    config = SimpleNamespace(enable_super_kernel=True, batch_super_kernel_tail_reset=True)
+    with (
+        patch.object(v2_utils, "get_ascend_config", return_value=SimpleNamespace(ascend_compilation_config=config)),
+        patch.object(v2_utils.torch.npu, "graph", return_value=nullcontext()),
+        patch.object(v2_utils, "super_kernel_scope", return_value=nullcontext()),
+        patch.object(v2_utils, "join_prefetch_stream_after_forward"),
+        patch.object(v2_utils, "weak_ref_workspaces"),
+        patch("vllm_ascend.compilation.super_kernel_tail_reset.SuperKernelTailReset", return_value=tail),
+        v2_utils.torch_npu_graph_wrapper(graph),
+    ):
+        pass
+    assert sequence.mock_calls == [
+        call.capture_handle(),
+        call.optimize(optimize_options={"aggressive_opt_strategies": {"task_breaker_bypass": 1}}),
+        call.install(graph),
+    ]
