@@ -156,6 +156,7 @@ def _configure_backend(
                 options["super_kernel_optimize"] = True
                 options["super_kernel_optimize_options"] = {
                     "aggressive_opt_strategies": {"task_breaker_bypass": 1},
+                    "early_start": 1,
                 }
                 # options["super_kernel_debug_options"]={
                 #     "debug_sync_all": 1,

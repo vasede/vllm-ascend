@@ -216,6 +216,7 @@ def torch_npu_graph_wrapper(*args, **kwargs):
             graph.super_kernel_optimize(
                 optimize_options={
                     "aggressive_opt_strategies": {"task_breaker_bypass": 1},
+                    "early_start": 1,
                 },
                 # debug_options={
                 #     "debug_sync_all": 1,
