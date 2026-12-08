@@ -76,9 +76,9 @@ std::vector<const GraphTask*> tail_writes(const GraphStreams& streams)
 {
     std::vector<const GraphTask*> result;
     size_t fused_kernels = 0;
+    bool has_zero_write = false;
     for (const auto& tasks : streams) {
         std::vector<const GraphTask*> local;
-        bool in_tail = false;
         for (const auto& task : tasks) {
             const auto type = task.params.type;
             if (type == ACL_MODEL_RI_TASK_KERNEL) {
@@ -89,11 +89,12 @@ std::vector<const GraphTask*> tail_writes(const GraphStreams& streams)
                 fused_kernels += std::strncmp(name, "sk_", 3) == 0;
             }
             if (type == ACL_MODEL_RI_TASK_VALUE_WRITE && task.params.valueWriteTaskParams.value == 0) {
-                in_tail = true;
+                has_zero_write = true;
                 local.push_back(&task);
-            } else if (in_tail) {
-                TORCH_CHECK(type == ACL_MODEL_RI_TASK_DEFAULT || type == ACL_MODEL_RI_TASK_EVENT_RESET,
-                            "SuperKernel zero writes are interleaved with executable tasks");
+            } else if (type != ACL_MODEL_RI_TASK_DEFAULT && type != ACL_MODEL_RI_TASK_EVENT_RESET) {
+                // AIV graphs also clear flags between collectives. Only the
+                // final run of zero writes can move after graph completion.
+                local.clear();
             }
         }
         if (!local.empty()) {
@@ -101,6 +102,8 @@ std::vector<const GraphTask*> tail_writes(const GraphStreams& streams)
             result = std::move(local);
         }
     }
+    TORCH_CHECK(!has_zero_write || !result.empty(),
+                "SuperKernel zero writes are interleaved with executable tasks and have no batchable tail");
     TORCH_CHECK(result.empty() || fused_kernels > 0,
                 "Batched reset requires an optimized SuperKernel graph");
     return result;

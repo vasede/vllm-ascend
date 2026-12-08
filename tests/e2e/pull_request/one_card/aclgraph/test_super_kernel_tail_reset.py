@@ -80,3 +80,41 @@ def test_reset_rejects_writes_before_later_compute():
         reset.capture_handle()
     with pytest.raises(RuntimeError, match="interleaved"):
         reset.install(graph)
+
+
+def test_batched_reset_keeps_interleaved_flag_clears():
+    torch.npu.set_device(0)
+    runtime = ctypes.CDLL("libacl_rt.so")
+    runtime.aclrtValueWrite.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_void_p]
+    runtime.aclrtValueWrite.restype = ctypes.c_int
+    reset = SuperKernelTailReset()
+    flags = torch.zeros(1024, dtype=torch.int64, device="npu")
+    interleaved_flag = flags[:512]
+    tail_flag = flags[512:]
+    before = torch.empty(1, dtype=torch.int64, device="npu")
+    scratch = torch.empty_like(before)
+    output = torch.empty_like(before)
+    step = torch.ones_like(before)
+
+    sk_tail_reset_test_producer[(1,)](interleaved_flag, scratch, output, step, 1, 1)
+    flags.zero_()
+    torch.npu.synchronize()
+
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        stream = torch.npu.current_stream().npu_stream
+        sk_tail_reset_test_producer[(1,)](interleaved_flag, scratch, output, step, 1, 1)
+        assert runtime.aclrtValueWrite(interleaved_flag.data_ptr(), 0, 0, stream) == 0
+        sk_tail_reset_test_producer[(1,)](interleaved_flag, before, output, step, 1, 1)
+        sk_tail_reset_test_producer[(1,)](tail_flag, scratch, output, step, 1, 1)
+        assert runtime.aclrtValueWrite(tail_flag.data_ptr(), 0, 0, stream) == 0
+        reset.capture_handle()
+
+    reset.install(graph)
+    assert reset.count == 1
+    for _ in range(3):
+        graph.replay()
+    torch.npu.synchronize()
+    assert before.item() == 0
+    assert interleaved_flag[0].item() == 1
+    assert tail_flag[0].item() == 0
