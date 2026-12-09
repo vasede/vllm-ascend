@@ -155,7 +155,7 @@ def attention_all_reduce_with_prefetch(output, prefix):
         target[1],
         reduce_first,
         True,
-        on_compute_stream=prefix.endswith((".o_proj", ".out_proj")),
+        on_compute_stream=True,
     )
 
 

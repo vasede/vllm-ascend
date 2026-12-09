@@ -107,7 +107,7 @@ class NPUCommunicator(DeviceCommunicatorBase):
         use_direct = use_compute_stream or self._allreduce_outplace or self._share_allreduce_prefetch_event
         if direct is not None and use_direct and direct.accepts(input_):
             if use_compute_stream:
-                logger.info_once("Submitting Qwen decode attention AllReduce on the compute stream.")
+                logger.info_once("Submitting Qwen decode AllReduce on the compute stream.")
             return direct.all_reduce(
                 input_,
                 before_wait=launch_prefetch,

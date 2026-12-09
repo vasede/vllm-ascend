@@ -436,7 +436,7 @@ class AscendRowParallelLinear(RowParallelLinear):
                     _probe_target[1],
                     reduce_first,
                     True,
-                    self.prefix.endswith((".o_proj", ".out_proj")),
+                    True,
                 )
                 if not self.return_bias:
                     return output

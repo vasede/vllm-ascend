@@ -634,7 +634,7 @@ class AscendConfig:
     allreduce_outplace: bool = False
     # Share the producer event between the collective and prefetch streams.
     share_allreduce_prefetch_event: bool = False
-    # Submit eligible Qwen decode attention output reductions on the compute stream.
+    # Submit eligible Qwen decode attention and MLP output reductions on the compute stream.
     allreduce_on_compute_stream: bool = False
     # Opt in to the CANN ops-transformer Flash Attention backend for A5
     # non-MLA, non-sparse full-attention layers. Validated at backend selection.

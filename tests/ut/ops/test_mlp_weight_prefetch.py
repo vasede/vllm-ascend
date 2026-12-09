@@ -339,6 +339,22 @@ def test_next_qkv_supports_split_fused_and_full_attention(decoder_layers, projec
     assert prefetch._next_layer_input_proj_target(prefix.replace("layers.0", "layers.1")) is None
 
 
+def test_down_proj_requests_compute_stream_and_prefetches_next_layer(decoder_layers, monkeypatch):
+    output = torch.randn(1, 8)
+    prefix = decoder_layers[0].mlp.down_proj.prefix
+    next_weight = decoder_layers[1].linear_attn.in_proj_qkv.weight
+
+    def reduce(tensor, weight, ratio, reduce_first, defer_join, *, on_compute_stream):
+        assert tensor is output
+        assert weight is next_weight
+        assert ratio == 1.0
+        assert reduce_first and defer_join and on_compute_stream
+        return tensor
+
+    monkeypatch.setattr(prefetch, "all_reduce_with_weight_prefetch", reduce)
+    assert prefetch.attention_all_reduce_with_prefetch(output, prefix) is output
+
+
 @pytest.mark.parametrize("supports_issue", [False, True])
 def test_norm_fallback_does_not_duplicate_row_prefetch(prefetch_runtime, decoder_layers, monkeypatch, supports_issue):
     _, requests = prefetch_runtime
@@ -357,9 +373,10 @@ def test_norm_fallback_does_not_duplicate_row_prefetch(prefetch_runtime, decoder
 
 
 @pytest.mark.parametrize("return_bias", [False, True])
-def test_row_forward_retains_prefetch_after_large_shape_trace(prefetch_runtime, monkeypatch, return_bias):
+@pytest.mark.parametrize("projection", ["linear_attn.out_proj", "mlp.down_proj"])
+def test_row_forward_retains_prefetch_after_large_shape_trace(prefetch_runtime, monkeypatch, return_bias, projection):
     events, requests = prefetch_runtime
-    layer = row_projection("model.layers.0.linear_attn.out_proj")
+    layer = row_projection(f"model.layers.0.{projection}")
     layer.tp_rank = 0
     layer.skip_bias_add = False
     layer.return_bias = return_bias
@@ -386,7 +403,10 @@ def test_row_forward_retains_prefetch_after_large_shape_trace(prefetch_runtime, 
         assert len(requests) == (0 if tokens >= 500 else 1)
     assert graphs
     for gm in graphs:
-        assert sum("vllm.all_reduce_with_weight_prefetch" in str(node.target) for node in gm.graph.nodes) == 1
+        reduction, = [
+            node for node in gm.graph.nodes if "vllm.all_reduce_with_weight_prefetch" in str(node.target)
+        ]
+        assert reduction.args[5] is True
     torch._dynamo.reset()
 
 
