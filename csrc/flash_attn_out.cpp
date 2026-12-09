@@ -62,8 +62,8 @@ void launch_flash_attn(const at::Tensor& q, Args&... args) {
     workspace = at::empty({static_cast<int64_t>(workspace_size)}, q.options().dtype(at::kByte));
     workspace_addr = workspace.data_ptr();
   }
-  // Keep workspace alive until the queued host launcher has submitted it.
-  auto handler = [converted, workspace, workspace_addr, workspace_size, executor, stream]() -> int {
+  // Keep workspace on the submitting thread through command.Run(), as ACLNN_CMD does.
+  auto handler = [converted, workspace_addr, workspace_size, executor, stream]() -> int {
     if (c10_npu::check_dequeue_need_use(stream)) {
       TORCH_CHECK(aclrtUseStreamResInCurrentThread(stream) == ACL_SUCCESS, "Cannot acquire queued FlashAttn stream");
     }
