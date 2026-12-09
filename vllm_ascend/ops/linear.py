@@ -431,7 +431,12 @@ class AscendRowParallelLinear(RowParallelLinear):
                 # tracing, so decode captures retain the prefetch path.
                 reduce_first = self.prefix.endswith(".mlp.down_proj")
                 output = torch.ops.vllm.all_reduce_with_weight_prefetch(
-                    output_parallel, _probe_target[0], _probe_target[1], reduce_first, True
+                    output_parallel,
+                    _probe_target[0],
+                    _probe_target[1],
+                    reduce_first,
+                    True,
+                    self.prefix.endswith((".o_proj", ".out_proj")),
                 )
                 if not self.return_bias:
                     return output

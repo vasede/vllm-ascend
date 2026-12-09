@@ -149,11 +149,23 @@ def attention_all_reduce_with_prefetch(output, prefix):
     if target is None:
         return tensor_model_parallel_all_reduce(output)
     reduce_first = prefix.endswith(".mlp.down_proj")
-    return all_reduce_with_weight_prefetch(output, target[0], target[1], reduce_first, True)
+    return all_reduce_with_weight_prefetch(
+        output,
+        target[0],
+        target[1],
+        reduce_first,
+        True,
+        on_compute_stream=prefix.endswith((".o_proj", ".out_proj")),
+    )
 
 
 def all_reduce_with_weight_prefetch(
-    output: torch.Tensor, weight: torch.Tensor, ratio: float, reduce_first: bool, defer_join: bool = False
+    output: torch.Tensor,
+    weight: torch.Tensor,
+    ratio: float,
+    reduce_first: bool,
+    defer_join: bool = False,
+    on_compute_stream: bool = False,
 ) -> torch.Tensor:
     """Keep the token gate and stream operations opaque to torch.compile.
 
@@ -182,7 +194,10 @@ def all_reduce_with_weight_prefetch(
     if torch.distributed.is_initialized():
         tp_group = get_tp_group()
         if tp_group.world_size > 1:
-            return tp_group.device_communicator.all_reduce_with_prefetch(output, launch_prefetch)
+            communicator = tp_group.device_communicator
+            if on_compute_stream:
+                return communicator.all_reduce_with_prefetch(output, launch_prefetch, on_compute_stream=True)
+            return communicator.all_reduce_with_prefetch(output, launch_prefetch)
 
     output = tensor_model_parallel_all_reduce(output)
     launch_prefetch()
@@ -192,7 +207,12 @@ def all_reduce_with_weight_prefetch(
 
 
 def _all_reduce_with_weight_prefetch_fake(
-    output: torch.Tensor, weight: torch.Tensor, ratio: float, reduce_first: bool, defer_join: bool = False
+    output: torch.Tensor,
+    weight: torch.Tensor,
+    ratio: float,
+    reduce_first: bool,
+    defer_join: bool = False,
+    on_compute_stream: bool = False,
 ) -> torch.Tensor:
     return torch.empty_like(output)
 

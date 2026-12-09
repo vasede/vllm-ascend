@@ -99,6 +99,11 @@ The details of each configuration option are as follows:
 | `lmhead_tensor_parallel_size`    | int  | `0` | The custom tensor parallel size of `lm_head`.    |
 | `embedding_tensor_parallel_size` | int  | `0` | The custom tensor parallel size of `embedding`. |
 
+`allreduce_on_compute_stream` is a top-level option in `--additional-config` and defaults to `false`.
+When enabled, eligible Qwen decode `o_proj` and `out_proj` reductions on the weight-prefetch path submit
+direct HCCL AllReduce on the current compute stream. The producer event is recorded before the collective
+so weight prefetch can overlap it. Unsupported inputs use the existing ProcessGroupHCCL path.
+
 **ascend_compilation_config**
 
 | Name | Type | Default | Description |

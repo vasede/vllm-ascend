@@ -85,6 +85,8 @@ def test_hccl_notify_prefetch_notify_hccl_wait(prefetch_runtime, monkeypatch, re
     communicator = NPUCommunicator.__new__(NPUCommunicator)
     communicator.device_group = object()
     communicator._direct_all_reduce = None
+    communicator._allreduce_outplace = False
+    communicator._share_allreduce_prefetch_event = False
     group = SimpleNamespace(world_size=2, device_communicator=communicator)
     monkeypatch.setattr(prefetch.torch.distributed, "is_initialized", lambda: True)
     monkeypatch.setattr(prefetch, "get_tp_group", lambda: group)
@@ -110,8 +112,19 @@ def test_hccl_notify_prefetch_notify_hccl_wait(prefetch_runtime, monkeypatch, re
     assert len(requests) == 1
 
 
-@pytest.mark.parametrize(("outplace", "share_event"), [(True, False), (True, True), (False, True)])
-def test_all_reduce_and_prefetch_share_producer_event(prefetch_runtime, monkeypatch, outplace, share_event):
+@pytest.mark.parametrize(
+    ("outplace", "share_event", "compute_stream_enabled", "request_compute_stream"),
+    [
+        (True, False, False, False),
+        (True, True, False, True),
+        (False, True, True, False),
+        (False, False, True, True),
+        (True, True, True, True),
+    ],
+)
+def test_all_reduce_and_prefetch_share_producer_event(
+    prefetch_runtime, monkeypatch, outplace, share_event, compute_stream_enabled, request_compute_stream
+):
     from vllm_ascend.distributed.device_communicators.hccl_outplace_ar import HcclOutOfPlaceAllReduce
     from vllm_ascend.distributed.device_communicators.npu_communicator import NPUCommunicator
 
@@ -124,6 +137,8 @@ def test_all_reduce_and_prefetch_share_producer_event(prefetch_runtime, monkeypa
         return ready
 
     producer.record_event = record_event
+    producer.npu_stream = 2
+    use_compute_stream = compute_stream_enabled and request_compute_stream
 
     def wait_collective(source):
         assert source is (ready if share_event else producer)
@@ -143,6 +158,7 @@ def test_all_reduce_and_prefetch_share_producer_event(prefetch_runtime, monkeypa
         assert recv.value == result.data_ptr()
         assert (recv.value != send.value) == outplace
         assert count == x.numel()
+        assert args[-1].value == (producer.npu_stream if use_compute_stream else collective.npu_stream)
         result.copy_(x + 2)
         events.append("comm_notify")
 
@@ -151,6 +167,8 @@ def test_all_reduce_and_prefetch_share_producer_event(prefetch_runtime, monkeypa
     monkeypatch.setattr(prefetch.torch.Tensor, "record_stream", lambda *args: None)
     communicator = NPUCommunicator.__new__(NPUCommunicator)
     communicator._allreduce_outplace = outplace
+    communicator._share_allreduce_prefetch_event = share_event
+    communicator._allreduce_on_compute_stream = compute_stream_enabled
     communicator._direct_all_reduce = HcclOutOfPlaceAllReduce(
         SimpleNamespace(hcclAllReduce=reduce), 1, collective, x.device, share_prefetch_event=share_event
     )
@@ -159,11 +177,15 @@ def test_all_reduce_and_prefetch_share_producer_event(prefetch_runtime, monkeypa
     monkeypatch.setattr(prefetch, "get_tp_group", lambda: SimpleNamespace(world_size=2, device_communicator=communicator))
     monkeypatch.setattr(prefetch.torch, "empty_like", lambda _: result)
     x_before = x.clone()
-    actual = prefetch.all_reduce_with_weight_prefetch(x, torch.empty(16, 8), 1.0, False)
+    actual = prefetch.all_reduce_with_weight_prefetch(
+        x, torch.empty(16, 8), 1.0, False, on_compute_stream=request_compute_stream
+    )
     assert actual is result
     torch.testing.assert_close(actual, x_before + 2, rtol=0, atol=0)
     torch.testing.assert_close(x, x_before if outplace else x_before + 2, rtol=0, atol=0)
-    if share_event:
+    if use_compute_stream:
+        assert events == ["record", "comm_notify", "prefetch_wait_event", "prefetch"]
+    elif share_event:
         assert events == ["record", "comm_fork", "comm_notify", "prefetch_wait_event", "prefetch", "join"]
     else:
         assert events == ["comm_fork", "comm_notify", "fork", "prefetch", "join"]

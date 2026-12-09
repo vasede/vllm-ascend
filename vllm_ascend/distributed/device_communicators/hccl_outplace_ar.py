@@ -124,6 +124,7 @@ class HcclOutOfPlaceAllReduce:
         self._coll_stream = coll_stream
         self.device = device
         self._share_prefetch_event = share_prefetch_event
+        self._uses_compute_stream = False
 
     # ------------------------------------------------------------------ #
     # construction
@@ -235,6 +236,7 @@ class HcclOutOfPlaceAllReduce:
         *,
         before_wait: Callable[[torch.npu.Event | None], None] | None = None,
         inplace: bool = False,
+        on_compute_stream: bool = False,
     ) -> torch.Tensor:
         """Reduce-sum across the group, preserving the requested buffer semantics."""
         if self._comm is None:
@@ -248,19 +250,26 @@ class HcclOutOfPlaceAllReduce:
 
         with torch.npu.device(self.device):
             compute_stream = torch.npu.current_stream(self.device)
+            collective_stream = self._coll_stream
             ready = None
-            if compute_stream != self._coll_stream:
+            if on_compute_stream:
+                collective_stream = compute_stream
+                self._uses_compute_stream = True
+                if before_wait is not None:
+                    # Prefetch may overlap HCCL even when HCCL uses the producer stream.
+                    ready = compute_stream.record_event()
+            elif compute_stream != collective_stream:
                 if before_wait is not None and self._share_prefetch_event:
                     # Both streams start from the same producer boundary.
                     ready = compute_stream.record_event()
                     self._coll_stream.wait_event(ready)
                 else:
                     self._coll_stream.wait_stream(compute_stream)
-            # Pin both buffers against the caching allocator until the
-            # collective stream is done with them.
-            tensor.record_stream(self._coll_stream)
-            if out is not tensor:
-                out.record_stream(self._coll_stream)
+            # Cross-stream HCCL needs to keep both buffers alive.
+            if not on_compute_stream:
+                tensor.record_stream(collective_stream)
+                if out is not tensor:
+                    out.record_stream(collective_stream)
 
             # Read ``npu_stream`` at call time, after the event/allocator
             # work above: the torch_npu getter drains the host task queue
@@ -273,14 +282,14 @@ class HcclOutOfPlaceAllReduce:
                 hcclDataTypeEnum.from_torch(tensor.dtype),
                 hcclRedOpTypeEnum.hcclSum,
                 hcclComm_t(self._comm),
-                aclrtStream_t(self._coll_stream.npu_stream),
+                aclrtStream_t(collective_stream.npu_stream),
             )
             try:
                 if before_wait is not None:
                     before_wait(ready)
             finally:
-                if compute_stream != self._coll_stream:
-                    compute_stream.wait_stream(self._coll_stream)
+                if compute_stream != collective_stream:
+                    compute_stream.wait_stream(collective_stream)
         return out
 
     # ------------------------------------------------------------------ #
@@ -290,14 +299,17 @@ class HcclOutOfPlaceAllReduce:
         """Drop the borrowed handles (the process group owns their lifetime).
 
         Direct HCCL calls are not ``WorkHCCL`` objects, so nothing else
-        tracks them: drain the collective stream before the owning process
+        tracks them: drain the submitted work before the owning process
         group tears the communicator down.
         """
         if self._comm is None:
             return
         try:
             with torch.npu.device(self.device):
-                self._coll_stream.synchronize()
+                if self._uses_compute_stream:
+                    torch.npu.synchronize(self.device)
+                else:
+                    self._coll_stream.synchronize()
         except Exception:  # noqa: BLE001 - teardown must not raise
             pass
         self._comm = None
