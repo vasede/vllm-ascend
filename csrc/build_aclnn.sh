@@ -239,6 +239,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "mega_gdn_decode"
         "mega_gdn_decode_strided"
         "mega_gdn_decode_strided_batch"
+        "mega_gdn_decode_strided_batch_v2"
         "fused_swiglu_mlp"
     )
 
@@ -312,6 +313,56 @@ log_selected_ops
   # editable-build artifacts removable by the non-root user who built them.
   if [[ -d "${custom_ops_install_dir}/vendors/custom_transformer/scripts" ]]; then
     chmod u+w "${custom_ops_install_dir}/vendors/custom_transformer/scripts"
+  fi
+  if [[ "${SOC_ARG}" == "ascend950" ]]; then
+    python3 - "${ROOT_DIR}" "${custom_ops_install_dir}" <<'PY'
+import hashlib
+import json
+import re
+import sys
+from pathlib import Path
+
+root_dir = Path(sys.argv[1])
+install_dir = Path(sys.argv[2])
+hdr_path = (
+    root_dir
+    / "csrc"
+    / "attention"
+    / "mega_gdn_decode_strided_batch"
+    / "op_kernel"
+    / "mega_gdn_decode_strided_batch_pto_kernel.h"
+)
+vendor_root = install_dir / "vendors" / "custom_transformer"
+v1_bin_dir = vendor_root / "op_impl" / "ai_core" / "tbe" / "kernel" / "ascend950" / "mega_gdn_decode_strided_batch"
+v1_cfg_dir = vendor_root / "op_impl" / "ai_core" / "tbe" / "kernel" / "config" / "ascend950"
+v1_objs = sorted(v1_bin_dir.glob("*.o"))
+if hdr_path.is_file() and len(v1_objs) == 1 and v1_cfg_dir.is_dir():
+    hdr = hdr_path.read_text()
+    has_mte3_v = bool(
+        re.search(r"set_flag\s*\(\s*PIPE_MTE3\s*,\s*PIPE_V\s*,", hdr)
+        and re.search(r"wait_flag\s*\(\s*PIPE_MTE3\s*,\s*PIPE_V\s*,", hdr)
+    )
+    entry_cpp = hdr_path.with_name("mega_gdn_decode_strided_batch.cpp")
+    has_b1_guard = ("IsBatchOne || IsActiveSlot" not in hdr) or (
+        entry_cpp.is_file() and "batch_size==1" in entry_cpp.read_text().replace(" ", "")
+    )
+    obj_sha = hashlib.sha256(v1_objs[0].read_bytes()).hexdigest()
+    if has_mte3_v and has_b1_guard and obj_sha != "2691beac0f754fa28df8c2bf1e6e48b4ef6976d74f98d5009e74caa16aec0019":
+        cap_file = v1_cfg_dir / "mega_gdn_decode_strided_batch_capabilities.json"
+        cap_file.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "phase1_pad_pair_mte3_v_barrier": True,
+                    "is_batch_one_active_slot_guard": True,
+                    "v1_kernel_obj_name": v1_objs[0].name,
+                    "v1_kernel_obj_sha256": obj_sha,
+                },
+                indent=2,
+            )
+            + "\n"
+        )
+PY
   fi
   log "installer finished"
   log "installed files under ${custom_ops_install_dir} (maxdepth=4, first 120 entries):"

@@ -37,7 +37,6 @@ from vllm.triton_utils import triton
 from vllm.v1.attention.backend import AttentionBackend, AttentionMetadata  # type: ignore
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
-
 from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
@@ -825,6 +824,12 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 run_mega_gdn_decode(self, attn_metadata, mixed_qkv, z_decode, b, a, conv_weights_T, core_attn_out)
                 maybe_save_kv_layer_to_connector("", [])
                 return True
+        if not mixed_qkv.is_contiguous():
+            mixed_qkv = mixed_qkv.contiguous()
+        if not b.is_contiguous():
+            b = b.contiguous()
+        if not a.is_contiguous():
+            a = a.contiguous()
         if spec_sequence_masks is not None:
             if attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0:
                 mixed_qkv_spec = mixed_qkv

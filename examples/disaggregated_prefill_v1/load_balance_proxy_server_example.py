@@ -139,6 +139,17 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 logger = logging.getLogger(__name__)
 
+
+_DIAG_PHASES = os.getenv("VLLM_ASCEND_PROXY_DIAG_PHASES", "0") == "1"
+
+
+def diagnostic_phase(request_id, phase, **fields):
+    if not _DIAG_PHASES:
+        return
+    logger.info("QWEN_PD_PHASE %s", json.dumps(
+        {"id": request_id, "phase": phase, "unix_ns": time.time_ns(), **fields}
+    ))
+
 try:
     import uvloop  # type: ignore[import-not-found]
 
@@ -162,6 +173,7 @@ class InstanceInfo:
     decoder_host: str
     decoder_port: int
     prefiller_cached_tokens: int | None = None
+    prefiller_kv_released: bool = False
     decoder_released: bool = False
 
 
@@ -206,6 +218,8 @@ class BackendServer:
     ordinal: int
     active_tokens: float = 0.0
     active_kv_cache: float = 0.0
+    active_prefill_http: int = 0
+    last_dispatch_seq: int = 0
     heap_seq: int = 0
 
 
@@ -214,7 +228,7 @@ class RolePools:
     """Per-role scheduling state: live servers, priority heap, and drain-isolated keys."""
 
     servers: dict[str, BackendServer] = field(default_factory=dict)
-    heap: list[tuple[float, int, int, str]] = field(default_factory=list)
+    heap: list[tuple[Any, ...]] = field(default_factory=list)
     tainted: set[str] = field(default_factory=set)
 
 
@@ -280,6 +294,7 @@ class SharedProxyScheduler:
             ServerRole.DECODE: RolePools(),
         }
         self._ordinal = 0
+        self._dispatch_seq = 0
 
         for host, port in prefiller_instances:
             self._add_server_no_lock(ServerRole.PREFILL, host, port)
@@ -302,25 +317,41 @@ class SharedProxyScheduler:
         self._ordinal += 1
         return ordinal
 
-    def _priority(self, role: ServerRole, entry: BackendServer, key: str) -> float:
+    def _next_dispatch_seq(self) -> int:
+        self._dispatch_seq += 1
+        return self._dispatch_seq
+
+    def _heap_key(self, role: ServerRole, entry: BackendServer, key: str) -> tuple[Any, ...]:
         if key in self._pool(role).tainted:
-            return TAINT_PRIORITY
+            return (1, int(TAINT_PRIORITY), TAINT_PRIORITY, entry.last_dispatch_seq, entry.ordinal, entry.heap_seq, key)
         if role is ServerRole.PREFILL:
-            return entry.active_tokens + entry.active_kv_cache * 0.3
-        return entry.active_tokens
+            # Primary key: active_prefill_http (true in-flight prefill HTTP requests; decremented as soon as P returns).
+            # Secondary key: retained KV cache pressure (decremented after D yields first chunk).
+            # Tertiary key: last_dispatch_seq (round-robin among idle instances; earliest-started among equally busy).
+            return (
+                0,
+                entry.active_prefill_http,
+                round(entry.active_kv_cache * 0.3, 4),
+                entry.last_dispatch_seq,
+                entry.ordinal,
+                entry.heap_seq,
+                key,
+            )
+        return (0, 0, round(entry.active_tokens, 4), entry.last_dispatch_seq, entry.ordinal, entry.heap_seq, key)
 
     def _push_heap(self, role: ServerRole, key: str) -> None:
         pool = self._pool(role)
         entry = pool.servers[key]
         entry.heap_seq += 1
-        heapq.heappush(pool.heap, (self._priority(role, entry, key), entry.ordinal, entry.heap_seq, key))
+        heapq.heappush(pool.heap, self._heap_key(role, entry, key))
         if len(pool.heap) > 2 * len(pool.servers):
             self._reset_heap(role)
 
     def _pop_valid(self, role: ServerRole) -> str:
         pool = self._pool(role)
         while pool.heap:
-            _, _, seq, key = heapq.heappop(pool.heap)
+            item = heapq.heappop(pool.heap)
+            seq, key = item[-2], item[-1]
             if key not in pool.servers:
                 continue
             entry = pool.servers[key]
@@ -334,7 +365,7 @@ class SharedProxyScheduler:
         for key, entry in pool.servers.items():
             if bump_seq:
                 entry.heap_seq += 1
-            heap.append((self._priority(role, entry, key), entry.ordinal, entry.heap_seq, key))
+            heap.append(self._heap_key(role, entry, key))
         heapq.heapify(heap)
         pool.heap = heap
 
@@ -385,15 +416,27 @@ class SharedProxyScheduler:
         *,
         active_tokens: bool = False,
         kv_cache: bool = False,
+        prefill_http: bool = False,
     ) -> dict[str, Any]:
         key = self._pop_valid(role)
         entry = self._pool(role).servers[key]
+        inflight_before = entry.active_prefill_http
+        kv_before = entry.active_kv_cache
         if active_tokens:
             entry.active_tokens += load
         if kv_cache:
             entry.active_kv_cache += load
+        if prefill_http:
+            entry.active_prefill_http += 1
+        entry.last_dispatch_seq = self._next_dispatch_seq()
         self._push_heap(role, key)
-        return {"key": key, "host": entry.host, "port": entry.port}
+        return {
+            "key": key,
+            "host": entry.host,
+            "port": entry.port,
+            "inflight_http_before": inflight_before,
+            "kv_cache_before": round(kv_before, 4),
+        }
 
     def _release_load(
         self,
@@ -403,31 +446,39 @@ class SharedProxyScheduler:
         *,
         active_tokens: bool = False,
         kv_cache: bool = False,
+        prefill_http: bool = False,
     ) -> None:
         if not key or key not in self._pool(role).servers:
             return
         entry = self._pool(role).servers[key]
         if active_tokens:
-            entry.active_tokens -= load
+            entry.active_tokens = max(0.0, round(entry.active_tokens - load, 6))
         if kv_cache:
-            entry.active_kv_cache = max(0.0, entry.active_kv_cache - load)
+            entry.active_kv_cache = max(0.0, round(entry.active_kv_cache - load, 6))
+        if prefill_http:
+            entry.active_prefill_http = max(0, entry.active_prefill_http - 1)
         self._push_heap(role, key)
 
     def begin_request(self, load: float) -> dict[str, Any]:
-        """Pick a prefiller, reserve KV pressure, and count this as an active request."""
+        """Pick a prefiller, mark in-flight prefill HTTP + KV pressure, and count this as an active request."""
         with self._lock:
-            picked = self._pick_server(ServerRole.PREFILL, load, kv_cache=True)
+            picked = self._pick_server(ServerRole.PREFILL, load, kv_cache=True, prefill_http=True)
             self.request_num += 1
             return picked
 
     def reserve_prefill_kv(self, load: float) -> dict[str, Any]:
         """Pick a prefiller for recompute without bumping the active request count."""
         with self._lock:
-            return self._pick_server(ServerRole.PREFILL, load, kv_cache=True)
+            return self._pick_server(ServerRole.PREFILL, load, kv_cache=True, prefill_http=True)
 
     def pick_decoder(self, load: float) -> dict[str, Any]:
         with self._lock:
             return self._pick_server(ServerRole.DECODE, load, active_tokens=True)
+
+    def release_prefill_http(self, key: str) -> None:
+        """Immediately release in-flight prefill HTTP count as soon as P returns."""
+        with self._lock:
+            self._release_load(ServerRole.PREFILL, key, 0.0, prefill_http=True)
 
     def release_prefill_kv(self, key: str, load: float) -> None:
         with self._lock:
@@ -444,10 +495,17 @@ class SharedProxyScheduler:
         decoder_key: str | None,
         decoder_load: float,
         release_prefill_kv: bool,
+        release_prefill_http: bool = False,
     ) -> None:
         with self._lock:
-            if release_prefill_kv:
-                self._release_load(ServerRole.PREFILL, prefiller_key, prefiller_load, kv_cache=True)
+            if release_prefill_kv or release_prefill_http:
+                self._release_load(
+                    ServerRole.PREFILL,
+                    prefiller_key,
+                    prefiller_load,
+                    kv_cache=release_prefill_kv,
+                    prefill_http=release_prefill_http,
+                )
             self._release_load(ServerRole.DECODE, decoder_key, decoder_load, active_tokens=True)
             self.request_num = max(0, self.request_num - 1)
 
@@ -914,22 +972,36 @@ async def _abort_prefill_selection(
     prefiller_score: float,
     *,
     is_initial_request: bool,
+    release_prefill_http: bool = False,
 ) -> None:
     if is_initial_request:
-        await runtime.schedule("finish_request", prefiller_key, prefiller_score, None, 0.0, release_prefill_kv=True)
+        await runtime.schedule(
+            "finish_request",
+            prefiller_key,
+            prefiller_score,
+            None,
+            0.0,
+            release_prefill_kv=True,
+            release_prefill_http=release_prefill_http,
+        )
     else:
+        if release_prefill_http:
+            await runtime.schedule("release_prefill_http", prefiller_key)
         await runtime.schedule("release_prefill_kv", prefiller_key, prefiller_score)
 
 
 async def _finish_instance(runtime: WorkerRuntime, info: InstanceInfo, *, release_prefill_kv: bool) -> None:
+    should_release_kv = release_prefill_kv and not info.prefiller_kv_released
     await runtime.schedule(
         "finish_request",
         info.prefiller_key,
         info.prefiller_score,
         None if info.decoder_released else info.decoder_key,
         info.decoder_score,
-        release_prefill_kv,
+        should_release_kv,
     )
+    if should_release_kv:
+        info.prefiller_kv_released = True
     info.decoder_released = True
 
 
@@ -953,9 +1025,18 @@ async def assign_instances(
     decoder_score = calculate_decode_score(request_length)
     request_id = req_data.get("request_id") or next_req_id()
     pick_prefill = "begin_request" if is_initial_request else "reserve_prefill_kv"
+    diagnostic_phase(request_id, "prefill_pick_start")
     prefiller = await runtime.schedule(pick_prefill, prefiller_score)
+    diagnostic_phase(
+        request_id,
+        "prefill_pick_done",
+        prefiller=prefiller["key"],
+        inflight_http_before=prefiller.get("inflight_http_before", 0),
+        kv_cache_before=prefiller.get("kv_cache_before", 0.0),
+    )
     prefiller_key = prefiller["key"]
 
+    prefill_http_released = False
     try:
         response = await send_request_to_service(
             await runtime.get_client(ServerRole.PREFILL, prefiller_key),
@@ -965,24 +1046,42 @@ async def assign_instances(
             max_retries=args.max_retries,
             base_delay=args.retry_delay,
         )
+        await runtime.schedule("release_prefill_http", prefiller_key)
+        prefill_http_released = True
+        diagnostic_phase(request_id, "prefill_http_done")
+        response_json = response.json()
+        if not isinstance(response_json, dict):
+            raise ValueError(f"Prefill response JSON must be a dict, got {type(response_json).__name__}")
+        kv_transfer_params = response_json.get("kv_transfer_params", {})
+        if kv_transfer_params:
+            req_data["kv_transfer_params"] = kv_transfer_params
+        prefiller_cached_tokens = extract_cached_tokens(response_json)
     except (Exception, asyncio.CancelledError):
-        await _abort_prefill_selection(runtime, prefiller_key, prefiller_score, is_initial_request=is_initial_request)
+        await _abort_prefill_selection(
+            runtime,
+            prefiller_key,
+            prefiller_score,
+            is_initial_request=is_initial_request,
+            release_prefill_http=not prefill_http_released,
+        )
         raise
-
-    response_json = response.json()
-    kv_transfer_params = response_json.get("kv_transfer_params", {})
-    if kv_transfer_params:
-        req_data["kv_transfer_params"] = kv_transfer_params
-    prefiller_cached_tokens = extract_cached_tokens(response_json)
 
     decoder_key = None
     try:
+        diagnostic_phase(request_id, "decode_pick_start")
         decoder = await runtime.schedule("pick_decoder", decoder_score)
+        diagnostic_phase(request_id, "decode_pick_done")
         decoder_key = decoder["key"]
         prefiller_client = await runtime.get_client(ServerRole.PREFILL, prefiller_key)
         decoder_client = await runtime.get_client(ServerRole.DECODE, decoder_key)
     except (Exception, asyncio.CancelledError):
-        await _abort_prefill_selection(runtime, prefiller_key, prefiller_score, is_initial_request=is_initial_request)
+        await _abort_prefill_selection(
+            runtime,
+            prefiller_key,
+            prefiller_score,
+            is_initial_request=is_initial_request,
+            release_prefill_http=False,
+        )
         if decoder_key is not None:
             await runtime.schedule("release_decoder", decoder_key, decoder_score)
         raise
@@ -1009,8 +1108,9 @@ async def reassign_instances(
     previous_prefiller_kv_released: bool,
 ) -> InstanceInfo:
     runtime = get_runtime()
-    if not previous_prefiller_kv_released:
+    if not previous_prefiller_kv_released and not previous_instance.prefiller_kv_released:
         await runtime.schedule("release_prefill_kv", previous_instance.prefiller_key, previous_instance.prefiller_score)
+        previous_instance.prefiller_kv_released = True
     await _release_decoder_once(runtime, previous_instance)
     return await assign_instances(api, req_data, request_length, is_initial_request=False)
 
@@ -1068,7 +1168,14 @@ async def handle_completions_impl(api: str, request: Request):
             base_delay=args.retry_delay,
         )
         try:
+            diagnostic_phase(instance_info.request_id, "decode_http_start")
             preopened_first = await preopened_gen.__anext__()
+            diagnostic_phase(instance_info.request_id, "decode_first_sse_chunk")
+            if preopened_first and not instance_info.prefiller_kv_released:
+                await runtime.schedule(
+                    "release_prefill_kv", instance_info.prefiller_key, instance_info.prefiller_score
+                )
+                instance_info.prefiller_kv_released = True
         except asyncio.CancelledError:
             await _finish_instance(runtime, instance_info, release_prefill_kv=True)
             request_released = True
@@ -1100,7 +1207,7 @@ async def handle_completions_impl(api: str, request: Request):
             nonlocal request_released
             nonlocal preopened_gen, preopened_first
             generated_token = ""
-            released_kv = False
+            released_kv = instance_info.prefiller_kv_released
             retry_count = 0
             retry = True
             completion_tokens = 0
@@ -1113,6 +1220,7 @@ async def handle_completions_impl(api: str, request: Request):
                         "release_prefill_kv", instance_info.prefiller_key, instance_info.prefiller_score
                     )
                     released_kv = True
+                    instance_info.prefiller_kv_released = True
 
             try:
                 while retry:

@@ -1475,15 +1475,19 @@ AICORE PTO_INLINE void Run(
        conv_tile += vector_core_count) {
     if (conv_tile != vector_core_idx) {
       // The previous stores follow its vector work. Drain them before MTE2
-      // can overwrite the shared weight and sample buffers.
+      // can overwrite the shared weight and sample buffers, and before PIPE_V
+      // ZeroConvOutput can overwrite kConvOutputHalf when MTE2 is skipped on
+      // an all-inactive padding pair.
       set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
       wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+      set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+      wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
     }
     const int32_t channel_offset = (conv_tile % conv_tile_count) * kHeadDim;
     const int32_t first = (conv_tile / conv_tile_count) * 2;
     const int32_t first_read = IsBatchOne ? batch_one_read_state_idx : read_state_indices_handle[first];
     const int32_t first_write = IsBatchOne ? batch_one_write_state_idx : write_state_indices_handle[first];
-    const bool first_active = IsBatchOne || IsActiveSlot(num_slots, first_read, first_write);
+    const bool first_active = IsActiveSlot(num_slots, first_read, first_write);
 
     const int32_t second = first + 1;
     const bool has_second = !IsBatchOne && second < batch_size;
@@ -1505,7 +1509,11 @@ AICORE PTO_INLINE void Run(
       wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID2);
     }
     if constexpr (IsBatchOne) {
-      ConvSilu128<kConvBuffer0>();
+      if (first_active) {
+        ConvSilu128<kConvBuffer0>();
+      } else {
+        ZeroConvOutput<kConvBuffer0>();
+      }
     } else {
       if (first_active && second_active) {
         ConvSilu128<kConvBuffer0, true>();

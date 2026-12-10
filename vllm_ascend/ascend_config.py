@@ -27,7 +27,6 @@ from pydantic import ConfigDict, TypeAdapter, field_validator, model_validator
 from pydantic_core import ArgsKwargs
 from vllm.logger import logger
 from vllm.utils.math_utils import cdiv
-
 from vllm_ascend.config_utils import config
 from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
@@ -219,6 +218,7 @@ class AscendFusionConfig:
     fusion_ops_mega_gdn_chunked_batch: bool = False
     mega_gdn_max_batch_size: int = 128
     enable_mega_gdn_b64_single_launch: bool = False
+    enable_mega_gdn_v6_fastpath: bool = False
     enable_flash_attn_pa_bnbd: bool = False
 
 
@@ -2194,7 +2194,7 @@ def init_ascend_config(vllm_config: VllmConfig) -> AscendConfig:
             f"got {type(raw_weight_prefetch).__name__}."
         )
     weight_prefetch_config = WeightPrefetchConfig(raw_weight_prefetch)
-    
+
     new_config = AscendConfig(  # type: ignore[call-arg]
         scheduler_config=sched,
         sparse_kv_offload_config=sparse_kv,
