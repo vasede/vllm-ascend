@@ -174,6 +174,7 @@ class MooncakePullRecvingThread(threading.Thread):
     def run(self) -> None:
         """Consume queued requests and invoke the transfer implementation."""
         torch.npu.set_device(self.device)
+        _ = torch.empty(1, device=self.device)
         self.ready_event.set()
         while True:
             remote_engine_id, requests = self.request_queue.get()

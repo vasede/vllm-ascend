@@ -149,6 +149,9 @@ class MooncakeBaseConnectorWorker:
         device_index = (self.pp_rank * self.pcp_size + self.pcp_rank) * self.tp_size + self.tp_rank
         self.handshake_port = self.side_channel_port + device_index
 
+        mc_proto = os.getenv("MOONCAKE_PROTOCOL", "").strip() or getattr(self.ascend_config, "mooncake_protocol", "")
+        if mc_proto == "ascend" and "ASCEND_BASE_PORT" not in os.environ:
+            os.environ["ASCEND_BASE_PORT"] = str(22000 + ((self.handshake_port - 1024) % 350) * 100)
         device_name = str(torch.npu.current_device()) if self.pp_size > 1 else None
         self.engine = global_te.get_transfer_engine(
             self.side_channel_host,

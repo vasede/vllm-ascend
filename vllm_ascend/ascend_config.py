@@ -218,6 +218,7 @@ class AscendFusionConfig:
     fusion_ops_gdn_split_proj_v3: bool = False
     fusion_ops_mega_gdn_chunked_batch: bool = False
     mega_gdn_max_batch_size: int = 128
+    enable_flash_attn_pa_bnbd: bool = False
 
 
 @config(config=ConfigDict(frozen=True))
@@ -732,6 +733,8 @@ class AscendConfig:
     linear_attention_qkvz_layout: Literal["default", "nz_kn"] = "default"
     full_attention_qkv_layout: Literal["default", "nz_kn"] = "default"
     mooncake_equal_tp_pa_bbnd: bool = False
+    mooncake_protocol: str = ""
+    mooncake_device_name: str = ""
     # Optional explicit bridge to the existing vLLM environment setting.
     # None preserves the environment; true/false explicitly overrides it.
     VLLM_ALLOW_INSECURE_SERIALIZATION: bool | None = None

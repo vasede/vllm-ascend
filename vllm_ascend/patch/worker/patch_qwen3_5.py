@@ -75,7 +75,7 @@ def _use_split_cache_fusion(attention: Qwen3NextAttention) -> bool:
         return False
     vllm_config = impl.vllm_config
     allow_kv_consumer = (
-        cfg.mooncake_equal_tp_pa_bbnd
+        (cfg.mooncake_equal_tp_pa_bbnd or cfg.ascend_fusion_config.enable_flash_attn_pa_bnbd)
         and vllm_config.kv_transfer_config is not None
         and vllm_config.kv_transfer_config.is_kv_consumer
     )

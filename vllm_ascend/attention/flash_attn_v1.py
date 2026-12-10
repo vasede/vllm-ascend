@@ -66,6 +66,7 @@ FLASH_ATTN_MASK_MODE_CAUSAL = 3
 
 FLASH_ATTN_LAYOUT_TND = "TND"
 FLASH_ATTN_LAYOUT_PA_BBND = "PA_BBND"
+FLASH_ATTN_LAYOUT_PA_BNBD = "PA_BNBD"
 
 # The operator doc restricts D to 64/72/128/256 for the shared-KV
 # non-quantized interface (QK and V head dims must match here).
@@ -307,11 +308,17 @@ class AscendFlashAttnImpl(AscendAttentionBackendImpl):
                 f"AscendFlashAttnImpl requires head_size in {FLASH_ATTN_SUPPORTED_HEAD_DIMS}, "
                 f"got {self.head_size}."
             )
+        fusion_cfg = get_ascend_config().ascend_fusion_config
         if self.use_bnsd_kv_cache:
-            raise ValueError(
-                "AscendFlashAttnImpl requires the default PA_BBND paged KV cache layout. "
-                "Please unset VLLM_KV_CACHE_LAYOUT (LBHNC/HND) or use the default FIA backend."
-            )
+            if not fusion_cfg.enable_flash_attn_pa_bnbd:
+                raise ValueError(
+                    "AscendFlashAttnImpl requires the default PA_BBND paged KV cache layout. "
+                    "Please unset VLLM_KV_CACHE_LAYOUT (LBHNC/HND), enable "
+                    "ascend_fusion_config.enable_flash_attn_pa_bnbd, or use the default FIA backend."
+                )
+            self._layout_kv = FLASH_ATTN_LAYOUT_PA_BNBD
+        else:
+            self._layout_kv = FLASH_ATTN_LAYOUT_PA_BBND
         ops = get_flash_attn_ops()
         if ops is None:
             raise ValueError(
@@ -320,19 +327,19 @@ class AscendFlashAttnImpl(AscendAttentionBackendImpl):
                 "build). Please install a compatible cann_ops_transformer or "
                 "disable additional_config.enable_flash_attn."
             )
-        # Cache the resolved operators once. forward_impl and the metadata
-        # derivation run inside the captured region, so re-resolving via
-        # find_spec/import_module on every replay is both wasteful and can
-        # re-trigger import side effects each step.
         self._flash_attn_op, self._flash_attn_metadata_op = ops
         # The flash_attn_out extension writes results directly into the
         # preallocated output buffer via the ``_C_ascend::flash_attn_out``
-        # C++ bridge, avoiding the post-op copy. It is always enabled;
-        # ``enable_flash_attn_out_decode_only`` further restricts the direct
-        # path to decode steps (max_seqlen_q == 1).
-        fusion_cfg = get_ascend_config().ascend_fusion_config
+        # C++ bridge, avoiding the post-op copy. Direct output is the default
+        # for the PA_BBND KV-cache layout and is not gated by a switch; it is
+        # skipped for PA_BNBD (pair-major layout), where the extension does
+        # not apply. ``enable_flash_attn_out_decode_only`` further restricts
+        # the direct path to decode steps (max_seqlen_q == 1).
         self._flash_attn_out_decode_only = fusion_cfg.enable_flash_attn_out_decode_only
-        self._flash_attn_out_op = get_flash_attn_out_op()
+        if self._layout_kv == FLASH_ATTN_LAYOUT_PA_BBND:
+            self._flash_attn_out_op = get_flash_attn_out_op()
+        else:
+            self._flash_attn_out_op = None
 
     def _flash_attn_step_cache(self, attn_metadata: AscendMetadata) -> dict:
         # The model runner can build separate AscendMetadata objects for
@@ -436,6 +443,7 @@ class AscendFlashAttnImpl(AscendAttentionBackendImpl):
             self.head_size,
             max_seqlen_q,
             mask_mode,
+            self._layout_kv,
         )
         metadata = cache.get(plan_key)
         if metadata is None:
@@ -456,7 +464,7 @@ class AscendFlashAttnImpl(AscendAttentionBackendImpl):
                 win_left=-1,
                 win_right=-1,
                 layout_q=FLASH_ATTN_LAYOUT_TND,
-                layout_kv=FLASH_ATTN_LAYOUT_PA_BBND,
+                layout_kv=self._layout_kv,
                 layout_out=FLASH_ATTN_LAYOUT_TND,
             )
             cache[plan_key] = metadata
@@ -565,7 +573,7 @@ class AscendFlashAttnImpl(AscendAttentionBackendImpl):
             max_seqlen_q=max_seqlen_q,
             max_seqlen_kv=-1,
             layout_q=FLASH_ATTN_LAYOUT_TND,
-            layout_kv=FLASH_ATTN_LAYOUT_PA_BBND,
+            layout_kv=self._layout_kv,
             layout_out=FLASH_ATTN_LAYOUT_TND,
             return_softmax_lse=False,
         )

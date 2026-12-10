@@ -216,6 +216,32 @@ def qwen_split_cache(
     metadata, layer, cache, slots = get_attention_context(layer_name)
     if slots is None and metadata is not None:
         slots = metadata.slot_mapping
+    is_bbnd_1head = (
+        len(cache) == 2
+        and cache[0].ndim == 4
+        and cache[1].ndim == 4
+        and cache[0].shape[2:] == (1, 256)
+        and cache[1].shape == cache[0].shape
+        and not layer.impl.use_bnsd_kv_cache
+    )
+    is_bnbd_1head_equiv = False
+    if (
+        not is_bbnd_1head
+        and len(cache) == 2
+        and cache[0].ndim == 4
+        and cache[1].ndim == 4
+        and layer.impl.use_bnsd_kv_cache
+        and cache[0].shape[1] == 1
+        and cache[0].shape[3] == 256
+        and cache[1].shape == cache[0].shape
+        and cache[0].is_contiguous()
+        and cache[1].is_contiguous()
+    ):
+        try:
+            from vllm_ascend.ascend_config import get_ascend_config
+            is_bnbd_1head_equiv = bool(get_ascend_config().ascend_fusion_config.enable_flash_attn_pa_bnbd)
+        except Exception:
+            is_bnbd_1head_equiv = False
     can_fuse = (
         metadata is not None
         and metadata.num_prefills == 0
@@ -227,27 +253,21 @@ def qwen_split_cache(
         and slots is not None
         and slots.ndim == 1
         and slots.numel() >= qkv.shape[0]
-        and len(cache) == 2
-        and cache[0].ndim == 4
-        and cache[1].ndim == 4
-        and cache[0].shape[2:] == (1, 256)
-        and cache[1].shape == cache[0].shape
+        and (is_bbnd_1head or is_bnbd_1head_equiv)
         and cache[0].dtype == qkv.dtype
         and cache[1].dtype == qkv.dtype
-        and not layer.impl.use_bnsd_kv_cache
     )
     if can_fuse:
-        # Graph replay can change the real batch within a fixed bucket.
-        # Runner slot buffers mark padding with -1; do not specialize the
-        # captured write bound to metadata.num_actual_tokens.
+        kc_arg = cache[0].view(cache[0].shape[0], cache[0].shape[2], 1, 256) if is_bnbd_1head_equiv else cache[0]
+        vc_arg = cache[1].view(cache[1].shape[0], cache[1].shape[2], 1, 256) if is_bnbd_1head_equiv else cache[1]
         q, gate = torch.ops.vllm.ascend_split_qkv_cache(
             qkv,
             q_weight,
             k_weight,
             cos_sin,
             positions,
-            cache[0],
-            cache[1],
+            kc_arg,
+            vc_arg,
             slots,
             eps,
             mrope_section,

@@ -205,10 +205,13 @@ def run_mega_gdn_decode(layer, metadata, qkv, z, b, a, conv_weight, output) -> N
         z_c = z.contiguous()
         b_c = b.contiguous()
         a_c = a.contiguous()
-        conv_out = torch.empty((MAX_BATCH_SIZE, qkv.shape[1]), dtype=qkv.dtype, device=qkv.device)
-        for start in range(0, batch, MAX_BATCH_SIZE):
-            end = min(start + MAX_BATCH_SIZE, batch)
-            cur = end - start
+        num_chunks = (batch + MAX_BATCH_SIZE - 1) // MAX_BATCH_SIZE
+        max_chunk = (batch + num_chunks - 1) // num_chunks
+        conv_out = torch.empty((max_chunk, qkv.shape[1]), dtype=qkv.dtype, device=qkv.device)
+        start = 0
+        for chunk_idx in range(num_chunks):
+            cur = (batch - start + (num_chunks - chunk_idx) - 1) // (num_chunks - chunk_idx)
+            end = start + cur
             torch.ops._C_ascend.mega_gdn_decode_strided_batch(
                 qkv_c[start:end],
                 z_c[start:end],
@@ -226,6 +229,7 @@ def run_mega_gdn_decode(layer, metadata, qkv, z, b, a, conv_weight, output) -> N
                 output[start:end],
                 False,
             )
+            start = end
         return
     if 1 <= batch <= MAX_BATCH_SIZE and getattr(layer, "_mega_gdn_strided_batch_ready", False):
         logger.info_once("Using MegaGdnDecodeStridedBatch for B1-32 without state gather/scatter.")
