@@ -35,7 +35,7 @@ static ge::graphStatus Tiling(gert::TilingContext* ctx) {
   }
   const auto& q = ctx->GetInputShape(0)->GetStorageShape();
   const auto& z = ctx->GetInputShape(1)->GetStorageShape();
-  if (q.GetDimNum()!=2 || (q.GetDim(0)<1 || q.GetDim(0)>32) || z.GetDimNum()!=3 || z.GetDim(0)!=q.GetDim(0) || z.GetDim(2)!=128) return ge::GRAPH_FAILED;
+  if (q.GetDimNum()!=2 || (q.GetDim(0)<1 || q.GetDim(0)>64) || z.GetDimNum()!=3 || z.GetDim(0)!=q.GetDim(0) || z.GetDim(2)!=128) return ge::GRAPH_FAILED;
   const int64_t batch=q.GetDim(0), nv=z.GetDim(1), c=q.GetDim(1), qk=c-nv*128;
   if (qk<256 || qk%256) return ge::GRAPH_FAILED;
   const int64_t nk=qk/256;
@@ -58,7 +58,9 @@ static ge::graphStatus Tiling(gert::TilingContext* ctx) {
   data.SaveToBuffer(ctx->GetRawTilingData()->GetData(),ctx->GetRawTilingData()->GetCapacity());
   ctx->GetRawTilingData()->SetDataSize(data.GetDataSize());
   ctx->SetTilingKey((batch==1?2:1)+(*fla?0:10));
-  ctx->SetBlockDim(std::min<uint32_t>(std::max<int64_t>((c/128)*((batch+1)/2),batch*nv),platform.GetCoreNumAiv()));
+  const uint32_t block_dim = std::min<uint32_t>(std::max<int64_t>((c/128)*((batch+1)/2),batch*nv),platform.GetCoreNumAiv());
+  if (block_dim == 0 || (batch * nv + block_dim - 1) / block_dim > 64) return ge::GRAPH_FAILED;
+  ctx->SetBlockDim(block_dim);
   if (ctx->SetScheduleMode(1)!=ge::GRAPH_SUCCESS) return ge::GRAPH_FAILED;
   ctx->GetWorkspaceSizes(1)[0]=platform.GetLibApiWorkSpaceSize();
   return ge::GRAPH_SUCCESS;

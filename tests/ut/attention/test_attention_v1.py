@@ -1,10 +1,9 @@
 from types import SimpleNamespace
-from vllm.config import CacheConfig
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from vllm.config import CacheConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.kv_cache_interface import FullAttentionSpec
 

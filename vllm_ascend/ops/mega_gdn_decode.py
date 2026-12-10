@@ -18,6 +18,7 @@ from vllm_ascend.utils import bootstrap_custom_op_env, get_weight_prefetch_metho
 HEAD_DIM = 128
 CONV_HISTORY = 3
 MAX_BATCH_SIZE = 32
+SINGLE_LAUNCH_MAX_BATCH_B64 = 64
 MAX_CACHE_SLOTS = 1024
 STATE_IO_BLOCK = 1024
 NORM_EPS = 1e-6
@@ -36,7 +37,7 @@ def mega_gdn_decode_enabled() -> bool:
     return config.ascend_fusion_config.fusion_ops_mega_gdn_decode and is_950()
 
 
-def _mega_gdn_effective_max_batch(layer) -> int:
+def _mega_gdn_single_launch_max_batch(layer) -> int:
     if not getattr(layer, "_mega_gdn_strided_batch_ready", False):
         return MAX_BATCH_SIZE
     from vllm_ascend.ascend_config import get_ascend_config
@@ -45,9 +46,24 @@ def _mega_gdn_effective_max_batch(layer) -> int:
         fusion_cfg = get_ascend_config().ascend_fusion_config
     except RuntimeError:
         return MAX_BATCH_SIZE
-    if fusion_cfg.fusion_ops_mega_gdn_chunked_batch:
-        return max(MAX_BATCH_SIZE, int(fusion_cfg.mega_gdn_max_batch_size))
+    if getattr(fusion_cfg, "enable_mega_gdn_b64_single_launch", False):
+        return SINGLE_LAUNCH_MAX_BATCH_B64
     return MAX_BATCH_SIZE
+
+
+def _mega_gdn_effective_max_batch(layer) -> int:
+    if not getattr(layer, "_mega_gdn_strided_batch_ready", False):
+        return MAX_BATCH_SIZE
+    single_limit = _mega_gdn_single_launch_max_batch(layer)
+    from vllm_ascend.ascend_config import get_ascend_config
+
+    try:
+        fusion_cfg = get_ascend_config().ascend_fusion_config
+    except RuntimeError:
+        return single_limit
+    if fusion_cfg.fusion_ops_mega_gdn_chunked_batch:
+        return max(single_limit, int(fusion_cfg.mega_gdn_max_batch_size))
+    return single_limit
 
 
 @torch.no_grad()
@@ -192,10 +208,12 @@ def run_mega_gdn_decode(layer, metadata, qkv, z, b, a, conv_weight, output) -> N
     batch = qkv.shape[0]
     indices = metadata.non_spec_state_indices_tensor[:batch]
     native_op = None
-    if batch > MAX_BATCH_SIZE and getattr(layer, "_mega_gdn_strided_batch_ready", False):
+    single_limit = _mega_gdn_single_launch_max_batch(layer)
+    if batch > single_limit and getattr(layer, "_mega_gdn_strided_batch_ready", False):
         logger.info_once(
-            "Using chunked MegaGdnDecodeStridedBatch (chunk=%d) for B>32 without state gather/scatter.",
-            MAX_BATCH_SIZE,
+            "Using chunked MegaGdnDecodeStridedBatch (chunk=%d) for B>%d without state gather/scatter.",
+            single_limit,
+            single_limit,
         )
         index_arg = indices.to(torch.int32).contiguous()
         conv_w = conv_weight.contiguous()
@@ -205,7 +223,7 @@ def run_mega_gdn_decode(layer, metadata, qkv, z, b, a, conv_weight, output) -> N
         z_c = z.contiguous()
         b_c = b.contiguous()
         a_c = a.contiguous()
-        num_chunks = (batch + MAX_BATCH_SIZE - 1) // MAX_BATCH_SIZE
+        num_chunks = (batch + single_limit - 1) // single_limit
         max_chunk = (batch + num_chunks - 1) // num_chunks
         conv_out = torch.empty((max_chunk, qkv.shape[1]), dtype=qkv.dtype, device=qkv.device)
         start = 0
@@ -231,8 +249,11 @@ def run_mega_gdn_decode(layer, metadata, qkv, z, b, a, conv_weight, output) -> N
             )
             start = end
         return
-    if 1 <= batch <= MAX_BATCH_SIZE and getattr(layer, "_mega_gdn_strided_batch_ready", False):
-        logger.info_once("Using MegaGdnDecodeStridedBatch for B1-32 without state gather/scatter.")
+    if 1 <= batch <= single_limit and getattr(layer, "_mega_gdn_strided_batch_ready", False):
+        logger.info_once(
+            "Using MegaGdnDecodeStridedBatch for B1-%d without state gather/scatter.",
+            single_limit,
+        )
         native_op = torch.ops._C_ascend.mega_gdn_decode_strided_batch
     elif batch == 1 and getattr(layer, "_mega_gdn_strided_ready", False):
         logger.info_once("Using MegaGdnDecodeStrided for B1 without state gather/scatter.")

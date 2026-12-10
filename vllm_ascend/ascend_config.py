@@ -218,6 +218,7 @@ class AscendFusionConfig:
     fusion_ops_gdn_split_proj_v3: bool = False
     fusion_ops_mega_gdn_chunked_batch: bool = False
     mega_gdn_max_batch_size: int = 128
+    enable_mega_gdn_b64_single_launch: bool = False
     enable_flash_attn_pa_bnbd: bool = False
 
 

@@ -3,7 +3,6 @@ import inspect
 import types
 from unittest.mock import MagicMock, patch
 
-import numpy as np
 import torch
 
 
@@ -299,14 +298,14 @@ def test_p2_4_worker_acl_context_verification_and_custom_backend_registration():
     """Verify @register_backend decorates AscendAttentionBackend and
     _init_transfer_worker_acl_context binds & validates ACL context on worker threads.
     """
-    from vllm.v1.attention.backends.registry import AttentionBackendEnum
     from vllm_ascend.attention import attention_v1
     from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import pull_worker
 
     assert inspect.isclass(AscendAttentionBackend)
     assert not hasattr(attention_v1._is_bnsd_kv_cache_layout_name, "get_kv_cache_shape")
-    assert inspect.getsource(AscendAttentionBackend).lstrip().startswith('@register_backend(AttentionBackendEnum.CUSTOM, "ASCEND")')
+    expected_dec = '@register_backend(AttentionBackendEnum.CUSTOM, "ASCEND")'
+    assert inspect.getsource(AscendAttentionBackend).lstrip().startswith(expected_dec)
 
     fake_acl_rt = MagicMock()
     fake_acl_rt.set_context.return_value = 0
@@ -340,7 +339,7 @@ def test_r2_v3_default_rdma_pp_gt_1_preserves_mlx5_bond_0_filter(monkeypatch):
             te_holder = GlobalTE()
             fake_te = MagicMock()
             fake_te.initialize.return_value = 0
-            fake_mod = types.SimpleNamespace(TransferEngine=lambda: fake_te)
+            fake_mod = types.SimpleNamespace(TransferEngine=lambda _te=fake_te: _te)
             with patch.dict(
                 "sys.modules",
                 {"mooncake": types.SimpleNamespace(engine=fake_mod), "mooncake.engine": fake_mod},
@@ -358,6 +357,7 @@ def test_r2_v3_shared_protocol_resolution_strips_whitespace(monkeypatch):
     in port derivation (base_worker) and TransferEngine initialization.
     """
     import os
+
     from vllm_ascend.ascend_config import clear_ascend_config, init_ascend_config
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker
     from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
@@ -404,6 +404,7 @@ def test_r2_v3_mooncake_base_worker_init_pp_gt_1_and_whitespace_protocol(monkeyp
     2) mooncake_protocol= ascend  derives ASCEND_BASE_PORT and passes (ascend, 0).
     """
     import os
+
     from vllm.config import KVTransferConfig
     from vllm_ascend.ascend_config import clear_ascend_config
     from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake import base_worker
@@ -444,7 +445,9 @@ def test_r2_v3_mooncake_base_worker_init_pp_gt_1_and_whitespace_protocol(monkeyp
             patch.object(base_worker, "get_tensor_model_parallel_rank", return_value=0),
             patch.object(base_worker, "get_tp_group", return_value=types.SimpleNamespace(world_size=1)),
             patch.object(base_worker, "get_pp_group", return_value=types.SimpleNamespace(rank_in_group=0)),
-            patch.object(base_worker, "get_pcp_group", return_value=types.SimpleNamespace(rank_in_group=0, world_size=1)),
+            patch.object(
+                base_worker, "get_pcp_group", return_value=types.SimpleNamespace(rank_in_group=0, world_size=1)
+            ),
             patch.object(base_worker, "get_decode_context_model_parallel_world_size", return_value=1),
             patch.object(base_worker, "get_ip", return_value="127.0.0.1"),
             patch("torch.npu.current_device", return_value=0),

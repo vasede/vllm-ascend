@@ -31,7 +31,7 @@ void mega_gdn_decode_strided_batch(
     const at::Tensor& dt_bias,const at::Tensor& ssm_state,const at::Tensor& read_indices,
     const at::Tensor& write_indices,const at::Tensor& norm_weight,const at::Tensor& conv_out,
     const at::Tensor& out,bool fla_ssm_state_layout) {
-  TORCH_CHECK(qkv.dim()==2 && qkv.size(0)>=1 && qkv.size(0)<=32, "Strided MegaGdnDecode requires 1<=B<=32");
+  TORCH_CHECK(qkv.dim()==2 && qkv.size(0)>=1 && qkv.size(0)<=64, "Strided MegaGdnDecode requires 1<=B<=64");
   TORCH_CHECK(conv_state.dim()==3 && conv_state.size(1)==3 && conv_state.size(2)==qkv.size(1), "Invalid Conv state shape");
   TORCH_CHECK(ssm_state.dim()==4 && z.dim()==3 && z.size(0)==qkv.size(0) && z.size(2)==128 &&
               ssm_state.size(0)==conv_state.size(0) && ssm_state.size(1)==z.size(1) &&

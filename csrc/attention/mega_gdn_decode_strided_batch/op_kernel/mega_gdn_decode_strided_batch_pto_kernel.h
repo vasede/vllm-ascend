@@ -534,7 +534,7 @@ constexpr int32_t kConvStateLen = 3;
 constexpr int32_t kSsmHeadElements = kHeadDim * kHeadDim;
 constexpr int32_t kMaxNumKHeads = 16;
 constexpr int32_t kMaxNumVHeads = 64;
-constexpr int32_t kMaxBatchSize = 32;
+constexpr int32_t kMaxBatchSize = 64;
 constexpr int32_t kMaxConvDim =
     (2 * kMaxNumKHeads + kMaxNumVHeads) * kHeadDim;
 constexpr int32_t kMaxConvWeightElements = 4 * kMaxConvDim;
@@ -1597,10 +1597,7 @@ AICORE PTO_INLINE void Run(
         gather_work(1, contiguous_head_count);
     TASSIGN(gather_work, kUbGatherWork);
     for (int32_t i = 0; i < contiguous_head_count; ++i) {
-      int32_t source_head = head_phase + i;
-      if (source_head >= num_v_heads) {
-        source_head -= num_v_heads;
-      }
+      int32_t source_head = (head_phase + i) % num_v_heads;
       gather_indices.SetValue(i, source_head);
     }
     set_flag(PIPE_MTE2, PIPE_V, EVENT_ID6);
