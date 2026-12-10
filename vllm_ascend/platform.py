@@ -1409,6 +1409,13 @@ def _setup_worker_and_scheduler(
                 "vllm_ascend.core.batch_job_aware_scheduler.BatchJobAwareScheduler"
             )
 
+    if scheduler_config.decode_guard_config.enabled:
+        vllm_config.scheduler_config.scheduler_cls = (
+            "vllm_ascend.core.decode_guard_scheduler.DecodeGuardAsyncScheduler"
+            if vllm_config.scheduler_config.async_scheduling
+            else "vllm_ascend.core.decode_guard_scheduler.DecodeGuardScheduler"
+        )
+
 
 def _validate_sfa_dcp_kv_sp(vllm_config: VllmConfig) -> None:
     parallel_config = vllm_config.parallel_config

@@ -22,6 +22,13 @@ from vllm_ascend.utils import enable_custom_op, get_weight_prefetch_method, npu_
 from vllm_ascend.ops.swiglu_mlp import is_swiglu_mlp_batch, maybe_fused_dense_mlp, packed_swiglu_gate_weight
 
 MLP_PREFETCH_TOKEN_THRESHOLD = 500
+
+
+def _prefetch_token_threshold() -> int:
+    method = get_weight_prefetch_method()
+    if method is not None and hasattr(method, "max_prefetch_tokens"):
+        return int(method.max_prefetch_tokens)
+    return MLP_PREFETCH_TOKEN_THRESHOLD
 # This tree has no allreduce_rmsnorm_fusion_pass module; only the constant
 # is needed. 512 matches the reference tree's definition.
 ALLREDUCE_NORM_FUSE_THRESHOLD = 512
@@ -185,7 +192,7 @@ def all_reduce_with_weight_prefetch(
     """
     weight = _gate_prefetch_weight(weight, packed_gate, output)
     size = _prefetch_size(weight, ratio)
-    if size <= 0 or not 0 < output.shape[0] < MLP_PREFETCH_TOKEN_THRESHOLD:
+    if size <= 0 or not 0 < output.shape[0] < _prefetch_token_threshold():
         return tensor_model_parallel_all_reduce(output)
 
     def launch_prefetch(ready: torch.npu.Event | None = None) -> None:
@@ -234,7 +241,7 @@ def _start_prefetch(weight: torch.Tensor, dependency: torch.Tensor, ratio: float
     # ACL graphs are subsequently captured at smaller decode sizes.
     size = _prefetch_size(weight, ratio)
     tokens = dependency.shape[0] if num_tokens is None else num_tokens
-    if size <= 0 or not 0 < tokens < MLP_PREFETCH_TOKEN_THRESHOLD:
+    if size <= 0 or not 0 < tokens < _prefetch_token_threshold():
         return None
     compute = torch_npu.npu.current_stream()
     stream = prefetch_stream()
@@ -242,6 +249,11 @@ def _start_prefetch(weight: torch.Tensor, dependency: torch.Tensor, ratio: float
     with npu_stream_switch(stream):
         torch_npu.npu_prefetch(weight, dependency, size, 0)
     return stream
+
+
+def _finish_prefetch(stream):
+    if stream is not None:
+        torch_npu.npu.current_stream().wait_stream(stream)
 
 
 def prefetch_gemma_rms_norm(
@@ -256,13 +268,17 @@ def prefetch_gemma_rms_norm(
     join_existing_prefetch: bool = False,
     packed_gate: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    # Repeat the runtime eligibility check, not a Python trace-time token
-    # decision. Other reductions retain the Norm-overlap fallback.
-    if not join_existing_prefetch:
+    if join_existing_prefetch:
+        stream = (
+            prefetch_stream()
+            if _prefetch_size(weight, ratio) > 0 and 0 < x.shape[0] < _prefetch_token_threshold()
+            else None
+        )
+    else:
         target = _attention_gate_up_target(attention_prefix) if attention_prefix else None
         prefetched = (
             target is not None
-            and 0 < x.shape[0] < MLP_PREFETCH_TOKEN_THRESHOLD
+            and 0 < x.shape[0] < _prefetch_token_threshold()
             and _prefetch_size(_gate_prefetch_weight(target[0], target[2], x), target[1]) > 0
         )
         if not prefetched:
@@ -303,7 +319,10 @@ def attention_gate_with_prefetch(
     triton_split_qkv_rmsnorm_mrope() issued that fetch before the attention
     core. The prefetch only warms L2, so o_proj need not wait for it to finish.
     """
-    return sigmoid_mul(attn_output, gate) if fuse_gate else attn_output * torch.sigmoid(gate)
+    output = sigmoid_mul(attn_output, gate) if fuse_gate else attn_output * torch.sigmoid(gate)
+    if _prefetch_size(weight, ratio) > 0 and 0 < attn_output.shape[0] < _prefetch_token_threshold():
+        _finish_prefetch(prefetch_stream())
+    return output
 
 
 def _attention_gate_with_prefetch_fake(
@@ -326,9 +345,16 @@ def prefetch_gated_norm(
     """Apply gated norm after the GDN core launched out_proj prefetch."""
     from vllm_ascend.ops.layernorm import LayerNormFn
 
-    return LayerNormFn.apply(
+    out = LayerNormFn.apply(
         x, norm_weight, None, z, eps, None if group_size < 0 else group_size, norm_before_gate, True
     )
+    if (
+        ratio > 0
+        and weight.numel() * weight.element_size() * ratio >= 1
+        and 0 < num_tokens < _prefetch_token_threshold()
+    ):
+        _finish_prefetch(prefetch_stream())
+    return out
 
 
 def _prefetch_gated_norm_fake(

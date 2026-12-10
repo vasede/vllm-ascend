@@ -214,6 +214,10 @@ class AscendFusionConfig:
     fusion_ops_split_qkv_cache: bool = False
     fusion_ops_sigmoid_mul: bool = False
     fusion_ops_swiglu_mlp: bool = False
+    enable_flash_attn_out_decode_only: bool = True
+    fusion_ops_gdn_split_proj_v3: bool = False
+    fusion_ops_mega_gdn_chunked_batch: bool = False
+    mega_gdn_max_batch_size: int = 128
 
 
 @config(config=ConfigDict(frozen=True))
@@ -727,6 +731,7 @@ class AscendConfig:
     # Replace the Parameter storage once; no runtime token gate or duplicate cache.
     linear_attention_qkvz_layout: Literal["default", "nz_kn"] = "default"
     full_attention_qkv_layout: Literal["default", "nz_kn"] = "default"
+    mooncake_equal_tp_pa_bbnd: bool = False
     # Optional explicit bridge to the existing vLLM environment setting.
     # None preserves the environment; true/false explicitly overrides it.
     VLLM_ALLOW_INSECURE_SERIALIZATION: bool | None = None
@@ -1710,6 +1715,12 @@ class WeightPrefetchConfig:
             if type(max_prefetch_mib) is not int or max_prefetch_mib <= 0:
                 raise ValueError("weight_prefetch_config.max_prefetch_MiB must be a positive integer")
             self.max_prefetch_bytes = max_prefetch_mib * 1024 * 1024
+        self.max_prefetch_tokens: int = 500
+        if "max_prefetch_tokens" in weight_prefetch_config:
+            max_tokens = weight_prefetch_config["max_prefetch_tokens"]
+            if type(max_tokens) is not int or max_tokens < 0:
+                raise ValueError("weight_prefetch_config.max_prefetch_tokens must be a non-negative integer")
+            self.max_prefetch_tokens = max_tokens
 
 
 @config
@@ -1853,6 +1864,29 @@ class DyntraLBConfig:
 
 
 @config
+class DecodeGuardConfig:
+    """Configuration object for ``scheduler_config.decode_guard_config``."""
+
+    enabled: bool = False
+    tail_drain_tokens: int = 24
+    max_tail_drain_steps: int = 28
+    min_waiting_prefills: int = 0
+    max_prefill_wait_ms: float = 25.0
+
+    @model_validator(mode="after")
+    def _validate_config(self) -> DecodeGuardConfig:
+        if self.tail_drain_tokens < 0:
+            raise ValueError(f"decode_guard_config.tail_drain_tokens must be >= 0, got {self.tail_drain_tokens}.")
+        if self.max_tail_drain_steps < 0:
+            raise ValueError(f"decode_guard_config.max_tail_drain_steps must be >= 0, got {self.max_tail_drain_steps}.")
+        if self.min_waiting_prefills < 0:
+            raise ValueError(f"decode_guard_config.min_waiting_prefills must be >= 0, got {self.min_waiting_prefills}.")
+        if self.max_prefill_wait_ms < 0:
+            raise ValueError(f"decode_guard_config.max_prefill_wait_ms must be >= 0, got {self.max_prefill_wait_ms}.")
+        return self
+
+
+@config
 class SchedulerConfig:
     """Configuration object for ``additional_config["scheduler_config"]``.
 
@@ -1870,6 +1904,7 @@ class SchedulerConfig:
     profiling_chunk_config: ProfilingChunkConfig = dataclasses.field(default_factory=ProfilingChunkConfig)
     batch_job_sched_config: BatchJobSchedConfig = dataclasses.field(default_factory=BatchJobSchedConfig)
     dyntra_lb_config: DyntraLBConfig = dataclasses.field(default_factory=DyntraLBConfig)
+    decode_guard_config: DecodeGuardConfig = dataclasses.field(default_factory=DecodeGuardConfig)
 
     @classmethod
     def from_additional_config(cls, additional_config: dict[str, Any]) -> SchedulerConfig:
@@ -1911,6 +1946,7 @@ class SchedulerConfig:
             "profiling_chunk_config": _resolve("profiling_chunk_config", {}),
             "batch_job_sched_config": _resolve("batch_job_sched_config", {}),
             "dyntra_lb_config": scheduler_config.get("dyntra_lb_config", {}),
+            "decode_guard_config": scheduler_config.get("decode_guard_config", {}),
         }
         # Forward nested unknown keys to pydantic so extra="forbid" reports
         # typos instead of the resolver silently dropping them.

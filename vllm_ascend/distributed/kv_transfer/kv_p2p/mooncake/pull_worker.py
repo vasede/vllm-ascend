@@ -1180,9 +1180,23 @@ class MooncakePullRecvingThread(threading.Thread):
             for request_id, (local_block_ids, remote_block_ids) in block_ids_by_request.items()
         }
         remote_tp_metadata = remote_metadata.metadata_by_pcp_rank[remote_pcp_rank].metadata_by_tp_rank[remote_tp_rank]
-        transfer_whole_block = is_circular_kv_cache_spec(spec) or isinstance(
-            spec,
-            (MLAAttentionSpec, SlidingWindowMLASpec, AscendSFAIndexerCacheSpec),
+        equal_tp_pa_bbnd = False
+        try:
+            from vllm_ascend.ascend_config import get_ascend_config
+
+            equal_tp_pa_bbnd = (
+                bool(get_ascend_config().mooncake_equal_tp_pa_bbnd)
+                and self.tp_size == remote_metadata.tp_size
+            )
+        except Exception:
+            pass
+        transfer_whole_block = (
+            equal_tp_pa_bbnd
+            or is_circular_kv_cache_spec(spec)
+            or isinstance(
+                spec,
+                (MLAAttentionSpec, SlidingWindowMLASpec, AscendSFAIndexerCacheSpec),
+            )
         )
         if transfer_whole_block:
             for (local_layer_index, remote_layer_index), transfer_entries in transfer_entries_by_layer.items():

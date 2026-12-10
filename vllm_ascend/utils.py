@@ -456,7 +456,26 @@ def _prepend_env_path(env_name: str, path: str) -> None:
         os.environ[env_name] = ":".join(path_entries)
 
 
+def _append_env_path(env_name: str, path: str) -> None:
+    current_value = os.environ.get(env_name, "")
+    path_entries = [entry for entry in current_value.split(":") if entry]
+    if path not in path_entries:
+        path_entries.append(path)
+        os.environ[env_name] = ":".join(path_entries)
+
+
 def bootstrap_custom_op_env(*, include_vendor_lib: bool = False) -> None:
+    # Ensure system-installed custom_transformer OPP (e.g. FlashAttn) remains
+    # discoverable after prepending vllm_ascend's bundled custom_transformer dir.
+    opp_root = os.environ.get("ASCEND_OPP_PATH", "/usr/local/Ascend/cann-9.2.0/opp")
+    sys_vendor_path = os.path.join(opp_root, "vendors", _CUSTOM_OP_VENDOR_DIR)
+    if os.path.exists(sys_vendor_path):
+        _append_env_path("ASCEND_CUSTOM_OPP_PATH", sys_vendor_path)
+        if include_vendor_lib:
+            sys_lib_path = os.path.join(sys_vendor_path, "op_api", "lib")
+            if os.path.exists(sys_lib_path):
+                _append_env_path("LD_LIBRARY_PATH", sys_lib_path)
+
     for vendor in (_CUSTOM_OP_VENDOR_DIR, _MEGA_GDN_VENDOR_DIR):
         vendor_path = os.path.join(_CUSTOM_OP_BASE_DIR, "_cann_ops_custom", "vendors", vendor)
         if not os.path.exists(vendor_path):

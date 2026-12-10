@@ -120,11 +120,10 @@ void flash_attn_out(
   std::string layout_q = "TND", layout_kv = "PA_BBND", layout_out = "TND";
   auto lq = layout_q.data(), lk = layout_kv.data(), lo = layout_out.data();
   int64_t return_lse = 0;
-  const double dropout_p = 0.0;
-  // The current ACLNN ABI takes optional seed and offset tensors even with dropout disabled.
+  double dropout_p = 0.0;
   launch_flash_attn(q, q, k, v, block_table, cu_seqlens_q, absent, absent, seqused_kv, sinks,
-                   attn_mask, metadata, absent, absent, scale, mask_mode, win_left, win_right,
-                   max_seqlen_q, max_seqlen_kv, lq, lk, lo, return_lse, dropout_p, output, lse);
+                   attn_mask, metadata, absent, absent, scale, mask_mode, win_left, win_right, max_seqlen_q,
+                   max_seqlen_kv, lq, lk, lo, return_lse, dropout_p, output, lse);
 }
 
 void flash_attn_out_meta(

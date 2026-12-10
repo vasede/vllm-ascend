@@ -36,6 +36,20 @@ def mega_gdn_decode_enabled() -> bool:
     return config.ascend_fusion_config.fusion_ops_mega_gdn_decode and is_950()
 
 
+def _mega_gdn_effective_max_batch(layer) -> int:
+    if not getattr(layer, "_mega_gdn_strided_batch_ready", False):
+        return MAX_BATCH_SIZE
+    from vllm_ascend.ascend_config import get_ascend_config
+
+    try:
+        fusion_cfg = get_ascend_config().ascend_fusion_config
+    except RuntimeError:
+        return MAX_BATCH_SIZE
+    if fusion_cfg.fusion_ops_mega_gdn_chunked_batch:
+        return max(MAX_BATCH_SIZE, int(fusion_cfg.mega_gdn_max_batch_size))
+    return MAX_BATCH_SIZE
+
+
 @torch.no_grad()
 def prepare_mega_gdn_weights(layer: torch.nn.Module) -> None:
     """Refresh the FP32 bias after loading, including layerwise reload."""
@@ -86,8 +100,9 @@ def supports_mega_gdn_decode(layer, metadata, qkv, z, b, a, conv_weight, output)
     batch, channels = qkv.shape
     nk = layer.num_k_heads // layer.tp_size
     nv = layer.num_v_heads // layer.tp_size
+    max_batch = _mega_gdn_effective_max_batch(layer)
     if (
-        not 1 <= batch <= MAX_BATCH_SIZE
+        not 1 <= batch <= max_batch
         or nk not in (1, 2, 4, 8, 16)
         or nv % nk != 0
         or not 1 <= nv // nk <= 4
@@ -177,6 +192,41 @@ def run_mega_gdn_decode(layer, metadata, qkv, z, b, a, conv_weight, output) -> N
     batch = qkv.shape[0]
     indices = metadata.non_spec_state_indices_tensor[:batch]
     native_op = None
+    if batch > MAX_BATCH_SIZE and getattr(layer, "_mega_gdn_strided_batch_ready", False):
+        logger.info_once(
+            "Using chunked MegaGdnDecodeStridedBatch (chunk=%d) for B>32 without state gather/scatter.",
+            MAX_BATCH_SIZE,
+        )
+        index_arg = indices.to(torch.int32).contiguous()
+        conv_w = conv_weight.contiguous()
+        a_log = layer.A_log.contiguous()
+        norm_w = layer.norm.weight.contiguous()
+        qkv_c = qkv.contiguous()
+        z_c = z.contiguous()
+        b_c = b.contiguous()
+        a_c = a.contiguous()
+        conv_out = torch.empty((MAX_BATCH_SIZE, qkv.shape[1]), dtype=qkv.dtype, device=qkv.device)
+        for start in range(0, batch, MAX_BATCH_SIZE):
+            end = min(start + MAX_BATCH_SIZE, batch)
+            cur = end - start
+            torch.ops._C_ascend.mega_gdn_decode_strided_batch(
+                qkv_c[start:end],
+                z_c[start:end],
+                b_c[start:end],
+                a_c[start:end],
+                conv_w,
+                conv,
+                a_log,
+                layer._mega_gdn_dt_bias,
+                ssm,
+                index_arg[start:end],
+                index_arg[start:end],
+                norm_w,
+                conv_out[:cur],
+                output[start:end],
+                False,
+            )
+        return
     if 1 <= batch <= MAX_BATCH_SIZE and getattr(layer, "_mega_gdn_strided_batch_ready", False):
         logger.info_once("Using MegaGdnDecodeStridedBatch for B1-32 without state gather/scatter.")
         native_op = torch.ops._C_ascend.mega_gdn_decode_strided_batch
@@ -275,7 +325,18 @@ def ascend_gdn_core_with_norm(
     fused = layer._forward_core(qkv, b, a, output, mega_z=z)
     method = get_weight_prefetch_method()
     ratio = method.get_attn_prefetch_ratio("linear_attention", "o") if method is not None else 0.0
-    if not fused:
+    if fused:
+        # The usual gated-norm op owns this join; mega already did the norm.
+        from vllm_ascend.ops.mlp_weight_prefetch import _finish_prefetch, _prefetch_size, _prefetch_token_threshold
+        from vllm_ascend.utils import prefetch_stream
+
+        if (
+            ratio > 0
+            and _prefetch_size(layer.out_proj.weight, ratio) > 0
+            and 0 < qkv.shape[0] < _prefetch_token_threshold()
+        ):
+            _finish_prefetch(prefetch_stream())
+    else:
         flat = output.reshape(-1, output.shape[-1])
         z_flat = z.reshape(-1, z.shape[-1])
         if ratio > 0:

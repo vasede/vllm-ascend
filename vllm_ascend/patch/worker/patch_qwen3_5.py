@@ -74,8 +74,13 @@ def _use_split_cache_fusion(attention: Qwen3NextAttention) -> bool:
     if not isinstance(impl, AscendFlashAttnImpl):
         return False
     vllm_config = impl.vllm_config
+    allow_kv_consumer = (
+        cfg.mooncake_equal_tp_pa_bbnd
+        and vllm_config.kv_transfer_config is not None
+        and vllm_config.kv_transfer_config.is_kv_consumer
+    )
     return (
-        vllm_config.kv_transfer_config is None
+        (vllm_config.kv_transfer_config is None or allow_kv_consumer)
         and vllm_config.parallel_config.prefill_context_parallel_size == 1
         and vllm_config.parallel_config.decode_context_parallel_size == 1
         and attention.attn.kv_sharing_target_layer_name is None

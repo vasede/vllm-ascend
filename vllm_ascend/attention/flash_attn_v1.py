@@ -43,6 +43,7 @@ import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context, is_forward_context_available
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.attention_v1 import (
     AscendAttentionBackend,
     AscendAttentionBackendImpl,
@@ -324,6 +325,13 @@ class AscendFlashAttnImpl(AscendAttentionBackendImpl):
         # find_spec/import_module on every replay is both wasteful and can
         # re-trigger import side effects each step.
         self._flash_attn_op, self._flash_attn_metadata_op = ops
+        # The flash_attn_out extension writes results directly into the
+        # preallocated output buffer via the ``_C_ascend::flash_attn_out``
+        # C++ bridge, avoiding the post-op copy. It is always enabled;
+        # ``enable_flash_attn_out_decode_only`` further restricts the direct
+        # path to decode steps (max_seqlen_q == 1).
+        fusion_cfg = get_ascend_config().ascend_fusion_config
+        self._flash_attn_out_decode_only = fusion_cfg.enable_flash_attn_out_decode_only
         self._flash_attn_out_op = get_flash_attn_out_op()
 
     def _flash_attn_step_cache(self, attn_metadata: AscendMetadata) -> dict:
@@ -526,6 +534,7 @@ class AscendFlashAttnImpl(AscendAttentionBackendImpl):
         direct_output = output[:num_tokens]
         use_direct_output = (
             self._flash_attn_out_op is not None
+            and (not self._flash_attn_out_decode_only or max_seqlen_q == 1)
             and direct_output.is_contiguous()
             and direct_output.dtype == query.dtype
             and direct_output.device == query.device

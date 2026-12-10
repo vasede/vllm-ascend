@@ -93,6 +93,7 @@ class WeightPrefetchMethod:
             )
         }
         self.max_prefetch_bytes = weight_prefetch_config.max_prefetch_bytes
+        self.max_prefetch_tokens = weight_prefetch_config.max_prefetch_tokens
         self.moe = ModuleWeightPrefetchConfig(
             module_name="moe",
             enable=weight_prefetch_config.enabled and self.is_moe,

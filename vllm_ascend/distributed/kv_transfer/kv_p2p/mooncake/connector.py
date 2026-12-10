@@ -103,6 +103,10 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
             # affect its transfer layout.
             return None
 
+        if bool((vllm_config.additional_config or {}).get("mooncake_equal_tp_pa_bbnd", False)):
+            logger.info_once("MooncakeConnector keeping default PA_BBND KV cache layout (mooncake_equal_tp_pa_bbnd=True).")
+            return None
+
         logger.info_once("MooncakeConnector is setting the KV cache layout to HND for direct D2D transfer.")
         return "HND"
 
