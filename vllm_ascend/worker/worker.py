@@ -1208,10 +1208,11 @@ class NPUWorker(WorkerBase):
         # Restrict the discardable kv_cache pool to backing cache allocations.
         # Persistent metadata created during initialize_kv_cache must stay
         # outside this pool so sleep/wake does not drop its contents.
-        self.model_runner.initialize_kv_cache(
-            kv_cache_config,
-            kv_cache_allocation_context=self._maybe_get_memory_pool_context(tag="kv_cache"),
-        )
+        with set_current_vllm_config(self.vllm_config):
+            self.model_runner.initialize_kv_cache(
+                kv_cache_config,
+                kv_cache_allocation_context=self._maybe_get_memory_pool_context(tag="kv_cache"),
+            )
 
         # MRV2's scheduler emits new_block_ids_to_zero whenever this flag is
         # set, so its worker-side consumer must use the same condition. Keep the

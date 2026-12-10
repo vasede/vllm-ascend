@@ -45,6 +45,7 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
 )
 from vllm_ascend.distributed.kv_transfer.utils.mooncake_transfer_engine import (
     global_te,
+    resolve_mooncake_protocol,
 )
 from vllm_ascend.distributed.kv_transfer.utils.utils import (
     get_transfer_timeout_value,
@@ -99,6 +100,16 @@ def _is_component_major_mla_binding(spec: KVCacheSpec, caches: tuple[torch.Tenso
     return rope.storage_offset() - nope.storage_offset() == nope_block_elems
 
 
+def _derive_ascend_base_port(handshake_port: int) -> int:
+    """Derive a unique per-rank ASCEND_BASE_PORT from handshake_port without modulo collisions."""
+    if not (1024 <= handshake_port <= 65468):
+        raise ValueError(
+            f"handshake_port must be in [1024, 65468] to derive a unique ASCEND_BASE_PORT, got {handshake_port}; "
+            "set ASCEND_BASE_PORT explicitly if using high ports."
+        )
+    return handshake_port + 32
+
+
 class MooncakeBaseConnectorWorker:
     """Worker implementation shared by Mooncake transfer modes."""
 
@@ -149,9 +160,9 @@ class MooncakeBaseConnectorWorker:
         device_index = (self.pp_rank * self.pcp_size + self.pcp_rank) * self.tp_size + self.tp_rank
         self.handshake_port = self.side_channel_port + device_index
 
-        mc_proto = os.getenv("MOONCAKE_PROTOCOL", "").strip() or getattr(self.ascend_config, "mooncake_protocol", "")
+        mc_proto = resolve_mooncake_protocol(self.ascend_config)
         if mc_proto == "ascend" and "ASCEND_BASE_PORT" not in os.environ:
-            os.environ["ASCEND_BASE_PORT"] = str(22000 + ((self.handshake_port - 1024) % 350) * 100)
+            os.environ["ASCEND_BASE_PORT"] = str(_derive_ascend_base_port(self.handshake_port))
         device_name = str(torch.npu.current_device()) if self.pp_size > 1 else None
         self.engine = global_te.get_transfer_engine(
             self.side_channel_host,

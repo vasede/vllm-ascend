@@ -74,6 +74,40 @@ _FIA_V2_WORKSPACE_KEY = "npu_fused_infer_attention_score_v2.workspace"
 _PA_WORKSPACE_KEY = "npu_paged_attention.workspace"
 
 
+def _is_bnsd_kv_cache_layout_name(layout_name: str | None) -> bool:
+    return layout_name in ("LBHNC", "HND")
+
+
+def _resolve_kv_cache_layout_name(vllm_config: VllmConfig | None = None) -> tuple[str | None, bool]:
+    """Resolve physical KV cache layout name and whether resolution is final.
+
+    In vLLM V1, EngineCore resolves ``CacheConfig.kv_cache_layout`` and pushes
+    it via ``set_kv_cache_layout`` RPC *after* ``load_model()`` (where
+    ``AttentionImpl.__init__`` runs) and *before* ``initialize_kv_cache()``.
+    Reading ``cache_config.kv_cache_layout`` dynamically bridges shape, writer,
+    and FlashAttn without requiring ``VLLM_KV_CACHE_LAYOUT`` in the environment.
+    """
+    cfg = vllm_config
+    if cfg is None:
+        from vllm.config import get_current_vllm_config_or_none
+
+        cfg = get_current_vllm_config_or_none()
+    cache_cfg = getattr(cfg, "cache_config", None) if cfg is not None else None
+    if cache_cfg is None:
+        from vllm_ascend import ascend_config as _ac
+
+        init_vc = getattr(_ac, "_INIT_VLLM_CONFIG", None)
+        cache_cfg = getattr(init_vc, "cache_config", None) if init_vc is not None else None
+    if cache_cfg is not None:
+        resolved = getattr(cache_cfg, "kv_cache_layout", None)
+        if isinstance(resolved, str) and resolved:
+            return resolved, True
+    env_layout = envs_vllm.VLLM_KV_CACHE_LAYOUT
+    if isinstance(env_layout, str) and env_layout:
+        return env_layout, True
+    return None, False
+
+
 @register_backend(AttentionBackendEnum.CUSTOM, "ASCEND")
 class AscendAttentionBackend(AttentionBackend):
     accept_output_buffer: bool = True
@@ -114,7 +148,8 @@ class AscendAttentionBackend(AttentionBackend):
         head_size: int,
         cache_dtype_str: str = "",
     ) -> tuple[int, ...]:
-        if envs_vllm.VLLM_KV_CACHE_LAYOUT in ("LBHNC", "HND"):
+        eff_layout, _ = _resolve_kv_cache_layout_name()
+        if _is_bnsd_kv_cache_layout_name(eff_layout):
             return (2, num_blocks, num_kv_heads, block_size, head_size)
         return (2, num_blocks, block_size, num_kv_heads, head_size)
 
@@ -565,8 +600,7 @@ class AscendAttentionBackendImpl(AttentionImpl):
         self.alibi_slopes = alibi_slopes
         self.attn_type = attn_type
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
-        self.kv_cache_layout = envs_vllm.VLLM_KV_CACHE_LAYOUT
-        self.use_bnsd_kv_cache = self.kv_cache_layout in ("LBHNC", "HND")
+        self._init_kv_cache_layout, _ = _resolve_kv_cache_layout_name(self.vllm_config)
 
         assert self.num_heads % self.num_kv_heads == 0
         self.num_queries_per_kv = self.num_heads // self.num_kv_heads
@@ -601,6 +635,17 @@ class AscendAttentionBackendImpl(AttentionImpl):
         # attn_metadata during graph replay. Record the captured layer name only
         # for that path.
         self._layer_name: str | None = None
+
+    @property
+    def kv_cache_layout(self) -> str | None:
+        layout_name, _ = _resolve_kv_cache_layout_name(getattr(self, "vllm_config", None))
+        if layout_name is not None:
+            return layout_name
+        return getattr(self, "_init_kv_cache_layout", None)
+
+    @property
+    def use_bnsd_kv_cache(self) -> bool:
+        return _is_bnsd_kv_cache_layout_name(self.kv_cache_layout)
 
     def _graph_metadata_layer_name(self, layer: AttentionLayer | None = None) -> str | None:
         layer_name = layer.layer_name if layer is not None else self._layer_name

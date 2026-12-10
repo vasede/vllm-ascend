@@ -49,6 +49,40 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.mooncake.utils import (
 )
 
 
+def _capture_primary_acl_context(device: Any) -> Any:
+    """Materialize the NPU primary ACL context on the owner worker thread once."""
+    torch.npu.set_device(device)
+    _ = torch.empty(1, device=device)
+    try:
+        import acl
+
+        ctx, ret = acl.rt.get_context()
+        if ret == 0 and ctx:
+            return ctx
+    except ImportError:
+        pass
+    return None
+
+
+def _init_transfer_worker_acl_context(device: Any, acl_ctx: Any = None) -> None:
+    """Bind and verify the NPU ACL context on transfer ThreadPoolExecutor workers."""
+    torch.npu.set_device(device)
+    try:
+        import acl
+
+        if acl_ctx is not None:
+            ret = acl.rt.set_context(acl_ctx)
+            if ret != 0:
+                raise RuntimeError(f"Failed to set ACL context on Mooncake transfer worker, ret={ret}")
+        cur_ctx, ret = acl.rt.get_context()
+        if ret != 0 or not cur_ctx:
+            raise RuntimeError(
+                f"Mooncake transfer worker has no active ACL context for device {device} (ret={ret}, ctx={cur_ctx})"
+            )
+    except ImportError:
+        pass
+
+
 class MooncakePullRecvingThread(threading.Thread):
     """D-side execution thread for Mooncake pull requests.
 
@@ -118,10 +152,11 @@ class MooncakePullRecvingThread(threading.Thread):
         self.dcp_size = dcp_size
         self.device = device
         self.ready_event = ready_event
+        self._acl_context = _capture_primary_acl_context(self.device)
         self.executor = ThreadPoolExecutor(
             max_workers=32,
-            initializer=torch.npu.set_device,
-            initargs=(self.device,),
+            initializer=_init_transfer_worker_acl_context,
+            initargs=(self.device, self._acl_context),
         )
         self.can_report_invalid_block_ids = len(kv_cache_config.kv_cache_groups) == 1
         self.encoder = msgspec.msgpack.Encoder()
@@ -173,8 +208,7 @@ class MooncakePullRecvingThread(threading.Thread):
 
     def run(self) -> None:
         """Consume queued requests and invoke the transfer implementation."""
-        torch.npu.set_device(self.device)
-        _ = torch.empty(1, device=self.device)
+        _init_transfer_worker_acl_context(self.device, self._acl_context)
         self.ready_event.set()
         while True:
             remote_engine_id, requests = self.request_queue.get()

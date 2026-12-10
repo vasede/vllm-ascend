@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from vllm.config import CacheConfig
 
 import vllm_ascend.attention.attention_v1 as attn_module
 from vllm_ascend.attention.attention_v1 import (
@@ -17,14 +18,16 @@ from vllm_ascend.attention.attention_v1 import (
 )
 
 
-def _make_impl(impl_cls=AscendAttentionBackendImpl):
+def _make_impl(impl_cls=AscendAttentionBackendImpl, use_bnsd: bool = False):
     impl = impl_cls.__new__(impl_cls)
     impl.num_heads = 2
     impl.num_kv_heads = 1
     impl.head_size = 4
     impl.scale = 0.5
     impl.attn_type = AttentionType.DECODER
-    impl.use_bnsd_kv_cache = False
+    cache_config = CacheConfig(block_size=128)
+    cache_config.kv_cache_layout = "HND" if use_bnsd else "NHD"
+    impl.vllm_config = SimpleNamespace(cache_config=cache_config)
     impl.key_cache = None
     impl.value_cache = None
     impl.sliding_window = None
@@ -92,8 +95,7 @@ def test_non_pa_params_preserve_current_kv_inputs(contiguous, cross_attention):
     ],
 )
 def test_pa_params_preserve_cache_storage_and_stride(use_bnsd, state):
-    impl = _make_impl()
-    impl.use_bnsd_kv_cache = use_bnsd
+    impl = _make_impl(use_bnsd=use_bnsd)
     shape = (2, 2, 1, 3, 4) if use_bnsd else (2, 2, 3, 1, 4)
     backing = torch.arange(48, dtype=torch.float32).view(shape)
     impl.key_cache, impl.value_cache = backing[:, 0], backing[:, 1]

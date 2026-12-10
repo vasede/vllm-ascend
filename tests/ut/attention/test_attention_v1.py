@@ -1,4 +1,6 @@
 from types import SimpleNamespace
+from vllm.config import CacheConfig
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -314,7 +316,9 @@ def test_pcp_cache_write_uses_gathered_inputs_and_restores_metadata(cache_write_
     impl.value_cache = None
     impl.kv_sharing_target_layer_name = None
     impl.is_kv_producer = True
-    impl.use_bnsd_kv_cache = False
+    pcp_cache_config = CacheConfig(block_size=128)
+    pcp_cache_config.kv_cache_layout = "NHD"
+    impl.vllm_config = SimpleNamespace(cache_config=pcp_cache_config)
 
     query = torch.empty((4, 2, 1))
     output = torch.empty((4, 2, 1))
@@ -597,7 +601,9 @@ class TestAscendAttentionBackendImpl(TestBase):
         self.assertTrue(impl.use_bnsd_kv_cache)
 
     def test_hnd_reshape_and_cache_passes_bnsd_to_device_operator(self):
-        self.impl.use_bnsd_kv_cache = True
+        hnd_cache_config = CacheConfig(block_size=128, cache_dtype="float16")
+        hnd_cache_config.kv_cache_layout = "HND"
+        self.impl.vllm_config.cache_config = hnd_cache_config
         query = torch.empty(2, 8, 64)
         key = torch.randn(2, 8, 64)
         value = torch.randn(2, 8, 64)
@@ -628,7 +634,9 @@ class TestAscendAttentionBackendImpl(TestBase):
         self.assertTrue(call_kwargs["use_bnsd"])
 
     def test_hnd_do_kv_cache_update_passes_bnsd_to_device_operator(self):
-        self.impl.use_bnsd_kv_cache = True
+        hnd_cache_config = CacheConfig(block_size=128, cache_dtype="float16")
+        hnd_cache_config.kv_cache_layout = "HND"
+        self.impl.vllm_config.cache_config = hnd_cache_config
         self.impl.key_cache = None
         self.impl.value_cache = None
         key = torch.randn(2, 8, 64)
@@ -660,7 +668,9 @@ class TestAscendAttentionBackendImpl(TestBase):
         current_key = torch.empty(1, 8, 64)
         current_value = torch.empty_like(current_key)
 
-        self.impl.use_bnsd_kv_cache = False
+        layout_cache_config = CacheConfig(block_size=128, cache_dtype="float16")
+        layout_cache_config.kv_cache_layout = "NHD"
+        self.impl.vllm_config.cache_config = layout_cache_config
         self.impl.key_cache = torch.empty(4, 128, 8, 64)
         self.impl.value_cache = torch.empty_like(self.impl.key_cache)
         key, value, block_size, _, _ = self.impl._get_fia_params(current_key, current_value, metadata)
@@ -668,7 +678,7 @@ class TestAscendAttentionBackendImpl(TestBase):
         self.assertEqual(value.shape, (4, 128, 512))
         self.assertEqual(block_size, 128)
 
-        self.impl.use_bnsd_kv_cache = True
+        layout_cache_config.kv_cache_layout = "HND"
         self.impl.key_cache = torch.empty(4, 8, 128, 64)
         self.impl.value_cache = torch.empty_like(self.impl.key_cache)
         key, value, block_size, _, _ = self.impl._get_fia_params(current_key, current_value, metadata)

@@ -2,6 +2,25 @@ import os
 import threading
 
 
+def resolve_mooncake_protocol(ascend_config: object | None = None) -> str:
+    env_proto = os.getenv("MOONCAKE_PROTOCOL")
+    if env_proto is not None and env_proto.strip():
+        return env_proto.strip().lower()
+    if ascend_config is None:
+        try:
+            from vllm_ascend.ascend_config import get_ascend_config
+
+            ascend_config = get_ascend_config()
+        except Exception:
+            ascend_config = None
+    cfg_proto = (
+        (getattr(ascend_config, "mooncake_protocol", "") or "").strip().lower()
+        if ascend_config is not None
+        else ""
+    )
+    return cfg_proto or "rdma"
+
+
 class GlobalTE:
     def __init__(self):
         self.transfer_engine = None
@@ -23,23 +42,31 @@ class GlobalTE:
                             "to run vLLM with MooncakeConnector."
                         ) from e
                     self.transfer_engine = TransferEngine()
-                    protocol = os.getenv("MOONCAKE_PROTOCOL", "").strip()
-                    dev_filter = os.getenv("MOONCAKE_DEVICE_NAME")
-                    if not protocol:
-                        try:
-                            from vllm_ascend.ascend_config import get_ascend_config
-                            cfg = get_ascend_config()
-                            protocol = (cfg.mooncake_protocol or "").strip()
-                            if dev_filter is None and cfg.mooncake_device_name:
-                                dev_filter = cfg.mooncake_device_name
-                        except Exception:
-                            pass
-                    if not protocol:
-                        protocol = "rdma"
-                    if dev_filter is None:
-                        dev_filter = "" if protocol in ("ascend", "tcp") else "mlx5_bond_0"
+                    cfg = None
+                    try:
+                        from vllm_ascend.ascend_config import get_ascend_config
+
+                        cfg = get_ascend_config()
+                    except Exception:
+                        cfg = None
+
+                    protocol = resolve_mooncake_protocol(cfg)
+
+                    env_dev = os.getenv("MOONCAKE_DEVICE_NAME")
+                    cfg_dev = (getattr(cfg, "mooncake_device_name", "") or "") if cfg is not None else ""
+                    if env_dev is not None:
+                        dev_filter = env_dev
+                    elif cfg_dev:
+                        dev_filter = cfg_dev
+                    elif protocol in ("ascend", "tcp"):
+                        dev_filter = device_name if device_name is not None else ""
+                    else:
+                        # Preserve parent RDMA NIC filter default ("mlx5_bond_0");
+                        # PP>1 workers pass str(torch.npu.current_device()) as device_name.
+                        dev_filter = "mlx5_bond_0"
                     if protocol == "ascend":
                         import torch
+
                         cur_dev = torch.npu.current_device()
                         torch.npu.set_device(cur_dev)
                         _ = torch.empty(1, device=f"npu:{cur_dev}")
