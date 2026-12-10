@@ -228,6 +228,7 @@ from vllm_ascend.utils import (
     weak_ref_tensor,
     weak_ref_tensors,
 )
+from vllm_ascend.worker.pd_first_token_graph import pd_first_token_graph_rows
 from vllm_ascend.worker.dcp_utils import (
     DCPAsyncSpecDecodeRebuildResult,
     DCPDummyRunMetadata,
@@ -2374,6 +2375,9 @@ class NPUModelRunner(GPUModelRunner):
                         scheduler_output.num_common_prefix_blocks,
                     )
 
+                pd_first_token_rows = self._get_pd_first_token_graph_rows(
+                    scheduler_output, num_scheduled_tokens_np, num_reqs
+                )
                 (
                     cudagraph_mode,
                     batch_desc,
@@ -2388,7 +2392,23 @@ class NPUModelRunner(GPUModelRunner):
                     use_cascade_attn=cascade_attn_prefix_lens is not None,
                     force_eager=self.model_config.enforce_eager,
                     num_encoder_reqs=len(scheduler_output.scheduled_encoder_inputs),
+                    pd_first_token_rows=pd_first_token_rows,
                 )
+                if cudagraph_mode is not CUDAGraphMode.FULL:
+                    if (
+                        self.ascend_config.scheduler_config.enable_pd_first_token_graph
+                        and self.is_kv_consumer
+                        and cudagraph_mode == CUDAGraphMode.NONE
+                        and get_tp_group().rank_in_group == 0
+                    ):
+                        logger.info(
+                            "PD first-token Graph experiment NONE: tokens=%d remote_rows=%d",
+                            num_tokens_unpadded,
+                            int(pd_first_token_rows.sum()) if pd_first_token_rows is not None else 0,
+                        )
+                    pd_first_token_rows = None
+                if pd_first_token_rows is not None:
+                    logger.info_once("Using FULL graph for completed Mooncake N-1 first-token recompute.")
 
                 if logger.isEnabledFor(logging.DEBUG):
                     logger.debug(
@@ -2506,6 +2526,7 @@ class NPUModelRunner(GPUModelRunner):
                     cascade_attn_prefix_lens=cascade_attn_prefix_lens,
                     cudagraph_runtime_mode=cudagraph_mode,
                     batch_descriptor=batch_desc,
+                    pd_first_token_rows=pd_first_token_rows,
                 )
 
                 self._sanitize_placeholder_input_ids_for_forward(
@@ -3327,6 +3348,44 @@ class NPUModelRunner(GPUModelRunner):
             num_tokens, intermediate_tensors, sync_self
         )
 
+    def _get_pd_first_token_graph_rows(
+        self,
+        scheduler_output: "SchedulerOutput",
+        query_lens: np.ndarray,
+        num_reqs: int,
+    ) -> np.ndarray | None:
+        if not self.ascend_config.scheduler_config.enable_pd_first_token_graph:
+            return None
+        if (
+            not self.is_kv_consumer
+            or self.is_kv_producer
+            or self.speculative_config is not None
+            or not self.model_config.is_hybrid
+            or self.model_config.hf_config.model_type != "qwen3_5"
+            or self.parallel_config.prefill_context_parallel_size != 1
+            or self.parallel_config.decode_context_parallel_size != 1
+            or self.dp_size != 1
+            or self.parallel_config.pipeline_parallel_size != 1
+            or self.compilation_config.cudagraph_mode != CUDAGraphMode.FULL_DECODE_ONLY
+            or self.cache_config.enable_prefix_caching
+            or scheduler_output.has_sync_kv_loads
+            or scheduler_output.scheduled_encoder_inputs
+            or self.num_prompt_logprobs
+        ):
+            return None
+        ready_ids = getattr(scheduler_output.kv_connector_metadata, "pd_first_token_ready_ids", None)
+        if not ready_ids:
+            return None
+        if any(self.requests[req_id].mm_features for req_id in self.input_batch.req_ids):
+            return None
+        return pd_first_token_graph_rows(
+            self.input_batch.req_ids,
+            query_lens,
+            self.input_batch.num_computed_tokens_cpu[:num_reqs],
+            self.input_batch.num_prompt_tokens[:num_reqs],
+            ready_ids,
+        )
+
     def _determine_batch_execution_and_padding(
         self,
         num_tokens: int,
@@ -3342,6 +3401,7 @@ class NPUModelRunner(GPUModelRunner):
         force_has_lora: bool | None = None,
         force_num_active_loras: int | None = None,
         num_encoder_reqs: int = 0,
+        pd_first_token_rows: np.ndarray | None = None,
     ) -> tuple[CUDAGraphMode, BatchDescriptor, bool, torch.Tensor | None, CUDAGraphStat | None]:
         num_tokens_padded = self._pad_for_sequence_parallelism(num_tokens)
         has_initial_state = np.all(self.input_batch.num_computed_tokens_cpu[:num_reqs] > 0)
@@ -3358,6 +3418,8 @@ class NPUModelRunner(GPUModelRunner):
                 and is_pd_decode_recompute_scheduler_enabled(self.vllm_config)
             ):
                 done_prefilling |= num_computed_tokens == num_prompt_tokens - 1
+            if pd_first_token_rows is not None:
+                done_prefilling |= pd_first_token_rows
             has_initial_state = has_initial_state and np.all(done_prefilling)
         uniform_decode = (
             (
@@ -3470,6 +3532,7 @@ class NPUModelRunner(GPUModelRunner):
         cudagraph_runtime_mode: CUDAGraphMode | None = None,
         batch_descriptor: BatchDescriptor | None = None,
         offload_dummy: bool = False,
+        pd_first_token_rows: np.ndarray | None = None,
     ) -> tuple[PerLayerAttnMetadata, CommonAttentionMetadata | None]:
         """
         :return: tuple[attn_metadata, spec_decode_common_attn_metadata]
@@ -3611,6 +3674,10 @@ class NPUModelRunner(GPUModelRunner):
                 :num_reqs_padded
             ]
             is_prefilling = num_computed_tokens_cpu < num_prompt_tokens_cpu
+            if pd_first_token_rows is not None:
+                # Match the captured single-token GDN branch. Token positions,
+                # computed lengths and the transferred cache slots stay intact.
+                is_prefilling[:num_reqs] &= ~torch.from_numpy(pd_first_token_rows)
             is_prefilling[num_reqs:] = False
         seq_lens_cpu = self.optimistic_seq_lens_cpu[:num_reqs_padded]
         if self.use_async_spec_decode:

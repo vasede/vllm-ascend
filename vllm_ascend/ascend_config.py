@@ -1904,6 +1904,7 @@ class SchedulerConfig:
 
     enable_balance_scheduling: bool = False
     recompute_scheduler_enable: bool = False
+    enable_pd_first_token_graph: bool = False
     short_request_first_config: ShortRequestFirstConfig = dataclasses.field(default_factory=ShortRequestFirstConfig)
     profiling_chunk_config: ProfilingChunkConfig = dataclasses.field(default_factory=ProfilingChunkConfig)
     batch_job_sched_config: BatchJobSchedConfig = dataclasses.field(default_factory=BatchJobSchedConfig)

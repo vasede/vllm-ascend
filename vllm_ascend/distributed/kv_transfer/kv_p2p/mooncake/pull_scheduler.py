@@ -531,6 +531,13 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         self._reqs_in_batch: set[str] = set()
         # D request -> (P scheduler host, port, P request id).
         self._reqs_recv_info: dict[str, tuple[str, int, str]] = {}
+        self._pd_first_token_ready_ids: set[str] = set()
+        self._enable_pd_first_token_graph = (
+            self.ascend_config.scheduler_config.enable_pd_first_token_graph
+            and self.need_truncate
+            and self.kv_transfer_config.is_kv_consumer
+            and not self.kv_transfer_config.is_kv_producer
+        )
         self._sending_thread: MooncakeSchedulerSendingThread | None = None
         self._recving_thread: MooncakeSchedulerRecvingThread | None = None
 
@@ -549,6 +556,7 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
         self._reqs_need_send.clear()
         self._reqs_in_batch.clear()
         self._reqs_recv_info.clear()
+        self._pd_first_token_ready_ids.clear()
 
     def set_xfer_handshake_metadata_from_workers(
         self,
@@ -665,6 +673,11 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
             )
 
         self._reqs_need_recv.clear()
+        if self._pd_first_token_ready_ids:
+            self._pd_first_token_ready_ids.difference_update(scheduler_output.finished_req_ids)
+            new_ids = {req.req_id for req in scheduler_output.scheduled_new_reqs}
+            meta.pd_first_token_ready_ids = self._pd_first_token_ready_ids.intersection(new_ids)
+            self._pd_first_token_ready_ids.difference_update(new_ids)
         meta.reqs_in_batch = self._reqs_in_batch
         self._reqs_in_batch = set()
         return meta
@@ -733,6 +746,12 @@ class MooncakePullConnectorScheduler(MooncakeBaseConnectorScheduler):
                 if self._recving_thread is None:
                     raise RuntimeError("Producer Mooncake scheduler received a receive-completion event")
                 self._recving_thread.add_request(*remote)
+                if (
+                    self._enable_pd_first_token_graph
+                    and req_id not in connector_output.failed_recving
+                    and not connector_output.invalid_block_ids
+                ):
+                    self._pd_first_token_ready_ids.add(req_id)
                 if req_id in connector_output.failed_recving:
                     logger.error(
                         "Mooncake D receive failed after worker aggregation: request_id=%s, "

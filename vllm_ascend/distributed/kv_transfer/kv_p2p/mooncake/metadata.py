@@ -146,6 +146,7 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
         self.requests: dict[str, ReqMeta] = {}
         self.requests_to_send: dict[str, float] = {}
         self.reqs_in_batch: set[str] = set()
+        self.pd_first_token_ready_ids: set[str] = set()
 
     def add_new_req(
         self,
